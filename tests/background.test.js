@@ -52,12 +52,17 @@ function createBackground({
   const storageChangedListeners = [];
   const tabMessages = [];
   let tabsToReturn = [];
+  const panelOptions = [];
+  const panelOpens = [];
+  const events = {};
+  const event = (name) => ({ addListener: (fn) => { events[name] = fn; } });
   const context = {
     console,
     setTimeout,
     clearTimeout,
     AbortController,
     TextDecoder,
+    URL,
     indexedDB: idb,
     fetch: async (url, options = {}) => {
       const target = String(url);
@@ -93,20 +98,27 @@ function createBackground({
         onChanged: { addListener: (fn) => storageChangedListeners.push(fn) },
       },
       tabs: {
+        onCreated: event("created"),
+        onUpdated: event("updated"),
         query: (queryInfo, callback) => callback(tabsToReturn),
         sendMessage: async (tabId, message) => {
           tabMessages.push({ tabId, message });
         },
       },
-      sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
+      action: { onClicked: event("actionClicked") },
+      sidePanel: {
+        setPanelBehavior: async () => {},
+        setOptions: async (options) => { panelOptions.push(structuredClone(options)); },
+        open: async (options) => { panelOpens.push(structuredClone(options)); },
+      },
       runtime: {
         getURL: (value) => value,
         getManifest: () => ({
           content_scripts: [{ matches: ["https://www.bilibili.com/video/*"] }],
         }),
         openOptionsPage() {},
-        onInstalled: { addListener() {} },
-        onStartup: { addListener() {} },
+        onInstalled: event("installed"),
+        onStartup: event("startup"),
         onMessage: {
           addListener(listener) {
             messageListener = listener;
@@ -157,10 +169,10 @@ function createBackground({
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "background.js"), "utf8"), context);
 
-  async function send(message) {
+  async function send(message, sender = {}) {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("消息没有回复")), 8000);
-      messageListener(message, {}, (result) => {
+      messageListener(message, sender, (result) => {
         clearTimeout(timeout);
         resolve(result);
       });
@@ -174,11 +186,152 @@ function createBackground({
     idb,
     storageChangedListeners,
     tabMessages,
+    panelOptions,
+    panelOpens,
+    events,
+    cacheStore,
     setTabs: (tabs) => {
       tabsToReturn = tabs;
     },
   };
 }
+
+function rewriteFixture(count = 8) {
+  return {
+    success: true, language: "zh-CN", videoInfo: { title: "生命周期回归" },
+    transcript: [{ from: 0, to: 1, content: "字幕" }],
+    segments: Array.from({ length: count }, (_, i) => ({
+      id: `s${i}`, start: i * 5, text: "这是需要处理的原始字幕内容".repeat(35),
+    })),
+  };
+}
+
+test("导出补充视频信息保留缓存字幕与已有译文", async () => {
+  const cached = rewriteFixture();
+  cached.translated = { s0: "保存的译文" };
+  const ctx = createBackground({ cached });
+  const result = await ctx.send({ action: "getExportVideoInfo", bvid: BVID, page: 1 });
+  assert.equal(result.success, true);
+  assert.equal(result.videoInfo.title, "标题");
+  assert.equal(ctx.cacheStore[`${BVID}:1`].translated.s0, "保存的译文");
+  assert.equal(ctx.cacheStore[`${BVID}:1`].segments.length, 8);
+  assert.equal((await ctx.send({ action: "getExportVideoInfo", bvid: "invalid" })).success, false);
+});
+
+function rewriteReply(options, kind) {
+  const body = JSON.parse(options.body);
+  const payload = JSON.parse(body.messages.at(-1).content.split('\n').find((line) => line.startsWith('{"segments":[')));
+  return { segments: payload.segments.map((s) => ({ id: s.id,
+    text: kind === "translate" ? "This is the translated subtitle." : s.text + "。" })) };
+}
+
+async function until(predicate) {
+  const deadline = Date.now() + 5000;
+  while (!await predicate()) {
+    assert.ok(Date.now() < deadline, "等待后台任务超时");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+for (const kind of ["translate", "polish"]) {
+  for (const scenario of ["刷新页面", "整页导航", "关闭后重新打开"]) {
+    test(`${kind}: ${scenario}销毁真实面板 Worker 后后台完成所有批次，新面板可关联`, async (t) => {
+      const { Worker } = require("node:worker_threads");
+      const transcript = rewriteFixture();
+      if (kind === "translate") transcript.segments.forEach((s) => { s.text = "这是一段需要翻译的字幕。"; });
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      let calls = 0;
+      const ctx = createBackground({ cached: transcript, aiReply: async ({ options }) => {
+        calls++;
+        if (calls === 1) await gate;
+        return rewriteReply(options, kind);
+      } });
+      const workers = [];
+      t.after(async () => { release(); await Promise.all(workers.map((w) => w.terminate())); });
+      const open = (start) => {
+        const worker = new Worker(path.join(__dirname, "helpers/rewrite-ui-worker.js"), {
+          workerData: { transcript, bvid: BVID, kind, start },
+        });
+        workers.push(worker);
+        const ready = new Promise((resolve, reject) => {
+          worker.on("error", reject);
+          worker.on("message", (msg) => {
+            if (msg.ready) resolve(msg.state);
+            else if (msg.message) ctx.send(msg.message).then(
+              (result) => worker.postMessage({ id: msg.id, result }),
+              (error) => worker.postMessage({ id: msg.id, error: error.message }));
+          });
+        });
+        return { worker, ready };
+      };
+      const first = open(true);
+      await until(() => calls === 1);
+      await first.worker.terminate();
+      const reopened = open(false);
+      const attached = await reopened.ready;
+      assert.equal(attached.task.kind, kind);
+      const duplicate = await ctx.send({ action: "runRewriteTask", taskId: "duplicate", kind, bvid: BVID, page: 1 });
+      assert.equal(duplicate.attached, true);
+      assert.equal(calls, 1);
+      release();
+      await until(async () => (await ctx.send({ action: "getAiTasks" })).tasks.length === 0);
+      const snapshot = await ctx.send({ action: "getRewriteState", bvid: BVID, page: 1 });
+      assert.equal(Object.keys(snapshot[kind === "translate" ? "translated" : "polished"]).length, 8);
+      assert.ok(calls > 1, "必须实际执行后续批次");
+      const finalPanel = await open(false).ready;
+      assert.equal(finalPanel.task, null);
+      assert.equal(Object.keys(finalPanel[kind === "translate" ? "translated" : "polished"]).length, 8);
+    });
+  }
+}
+
+test("后台重启后没有僵尸任务，保留首批缓存并只补剩余分段", async () => {
+  const cached = rewriteFixture();
+  cached.translated = Object.fromEntries(cached.segments.slice(0, 4).map((s) => [s.id, "Saved translation"]));
+  const requested = [];
+  const ctx = createBackground({ cached, aiReply: ({ options }) => {
+    const reply = rewriteReply(options, "translate");
+    requested.push(...reply.segments.map((s) => s.id));
+    return reply;
+  } });
+  const result = await ctx.send({ action: "runRewriteTask", taskId: "restart", kind: "translate", bvid: BVID, page: 1 });
+  assert.equal(result.success, true);
+  assert.deepEqual(requested, ["s4", "s5", "s6", "s7"]);
+  assert.equal(Object.keys(result.translated).length, 8);
+  assert.equal((await ctx.send({ action: "getAiTasks" })).tasks.length, 0);
+});
+
+test("后台批次部分失败自动补一轮，全失败也释放任务", async () => {
+  let calls = 0;
+  const ctx = createBackground({ cached: rewriteFixture(), aiReply: ({ options }) => {
+    if (++calls === 1) return { segments: [] };
+    return rewriteReply(options, "translate");
+  } });
+  const result = await ctx.send({ action: "runRewriteTask", taskId: "retry", kind: "translate", bvid: BVID, page: 1 });
+  assert.equal(result.success, true);
+  assert.equal(Object.keys(result.translated).length, 8);
+  const failing = createBackground({ cached: rewriteFixture(), aiReply: { segments: [] } });
+  assert.equal((await failing.send({ action: "runRewriteTask", taskId: "fail", kind: "translate", bvid: BVID })).success, false);
+  assert.equal((await failing.send({ action: "getAiTasks" })).tasks.length, 0);
+});
+
+test("后台取消会阻止后续批次并释放任务", async () => {
+  let calls = 0, release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = createBackground({ cached: rewriteFixture(), aiReply: async ({ options }) => {
+    calls++;
+    await gate;
+    return rewriteReply(options, "translate");
+  } });
+  const pending = ctx.send({ action: "runRewriteTask", taskId: "cancel", kind: "translate", bvid: BVID });
+  await until(() => calls === 1);
+  await ctx.send({ action: "cancelAiTask", taskId: "cancel" });
+  release();
+  assert.equal((await pending).success, false);
+  assert.equal(calls, 1);
+  assert.equal((await ctx.send({ action: "getAiTasks" })).tasks.length, 0);
+});
 
 // 笔记的正牌后端在沙箱的假 IndexedDB 里，用同一套真实驱动读出来断言。
 function notesRepository(idb) {
@@ -1083,4 +1236,54 @@ test("提示词状态回包带 reasoningEffort，供列表角标使用", async (
   const single = await ctx.send({ action: "getSystemPromptState", file: "qa.md" });
   assert.equal(single.success, true);
   assert.equal(single.reasoningEffort, "high");
+});
+
+
+test("页内面板默认关闭，打开广播所有 B 站页面，关闭后持久化", async () => {
+ const ctx = createBackground();
+ const sender = { tab: { id: 1, windowId: 7, url: "https://www.bilibili.com/video/" + BVID } };
+ ctx.setTabs([sender.tab, { id: 2, url: "https://space.bilibili.com/1" }, { id: 3, url: "https://example.com" }]);
+ assert.equal((await ctx.send({action:"getPagePanelState"},sender)).open,false);
+ await ctx.send({action:"openSidePanel"},sender);
+ assert.equal(ctx.storage.data.bili_digest_page_panel_open,true);
+ assert.deepEqual(ctx.tabMessages.map(x=>x.tabId),[1,2]);
+ await ctx.send({action:"setPagePanelOpen",open:false},sender);
+ assert.equal((await ctx.send({action:"getPagePanelState"},sender)).open,false);
+ const restarted = createBackground({storage:ctx.storage});
+ assert.equal((await restarted.send({action:"getPagePanelState"},sender)).open,false);
+ assert.equal(ctx.panelOpens.length,0);
+});
+test("页内面板宿主身份来自 sender，外站不能读写打开状态", async () => {
+ const ctx=createBackground();
+ const sender={tab:{id:5,windowId:7,url:"https://www.bilibili.com/"}};
+ const host=await ctx.send({action:"getPagePanelHost",tabId:99},sender);
+ assert.equal(host.tab.id,5);
+ const denied=await ctx.send({action:"setPagePanelOpen",open:true},{tab:{id:2,url:"https://bilibili.com.evil.org"}});
+ assert.equal(denied.success,false);
+ assert.equal(ctx.storage.data.bili_digest_page_panel_open,undefined);
+});
+test("打开和手动关闭串行保存，最终关闭不会被旧打开请求覆盖",async()=>{
+ const ctx=createBackground();
+ const sender={tab:{id:1,url:"https://www.bilibili.com/"}};
+ await Promise.all([ctx.send({action:"openSidePanel"},sender),ctx.send({action:"setPagePanelOpen",open:false},sender)]);
+ assert.equal(ctx.storage.data.bili_digest_page_panel_open,false);
+});
+
+test("悬浮布局持久化、广播并在后台重启后恢复，局部更新保留其他字段",async()=>{
+ const ctx=createBackground();const sender={tab:{id:1,url:"https://www.bilibili.com/"}};
+ ctx.setTabs([sender.tab,{id:2,url:"https://www.bilibili.com/video/"+BVID},{id:3,url:"https://example.com"}]);
+ await ctx.send({action:"setPagePanelLayout",layout:{x:100,y:150,width:600,height:500,bubbleX:200,bubbleY:50,pinned:true}},sender);
+ await ctx.send({action:"setPagePanelLayout",layout:{pinned:false}},sender);
+ assert.deepEqual(ctx.tabMessages.map(m=>m.tabId),[1,2,1,2]);
+ const restarted=createBackground({storage:ctx.storage});
+ const state=await restarted.send({action:"getPagePanelState"},sender);
+ assert.equal(state.layout.width,600);assert.equal(state.layout.x,100);assert.equal(state.layout.pinned,false);
+ assert.equal(state.layout.version,2);assert.equal(state.open,false);
+});
+test("拒绝外站布局写入、过滤非法布局且不接受客户端伪造版本",async()=>{
+ const ctx=createBackground();const sender={tab:{id:1,url:"https://www.bilibili.com/"}};
+ assert.equal((await ctx.send({action:"setPagePanelLayout",layout:{x:1}},{tab:{url:"https://example.com"}})).success,false);
+ assert.equal((await ctx.send({action:"setPagePanelLayout",layout:{width:NaN,height:-1,pinned:"true"}},sender)).success,false);
+ const result=await ctx.send({action:"setPagePanelLayout",layout:{x:120,pinned:true,version:999999,unknown:3}},sender);
+ assert.equal(result.layout.version,1);assert.equal(result.layout.unknown,undefined);
 });

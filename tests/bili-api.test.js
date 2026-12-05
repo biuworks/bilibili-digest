@@ -5,6 +5,12 @@ const API = require("../lib/bili-api.js");
 
 const BVID = "BV1GJ411x7h7";
 
+test("充电分类取专属标记，不把播放权限或缺失字段当作普通视频", () => {
+  assert.equal(API.normalizeVideoInfo({ is_upower_exclusive: true, is_upower_play: false }).isUpowerExclusive, true);
+  assert.equal(API.normalizeVideoInfo({ is_upower_exclusive: false, is_upower_play: true }).isUpowerExclusive, false);
+  assert.equal(API.normalizeVideoInfo({ is_upower_play: true }).isUpowerExclusive, null);
+});
+
 test("从播放页 URL 与裸字符串里解析 BV 号", () => {
   assert.equal(API.parseBvid(`https://www.bilibili.com/video/${BVID}?p=2`), BVID);
   assert.equal(API.parseBvid(BVID), BVID);
@@ -43,6 +49,7 @@ test("分 P 视频取对应分 P 的 cid、时长与标题", () => {
     desc: "简介",
     duration: 900,
     owner: { name: "某 UP" },
+    pubdate: 1796256000,
     pages: [
       { page: 1, cid: 111, part: "第一集", duration: 300 },
       { page: 2, cid: 222, part: "第二集", duration: 600 },
@@ -54,6 +61,7 @@ test("分 P 视频取对应分 P 的 cid、时长与标题", () => {
   assert.equal(first.title, "第一集");
   assert.equal(first.duration, 300);
   assert.equal(first.owner, "某 UP");
+  assert.equal(first.pubdate, 1796256000);
   assert.equal(first.pageCount, 2);
 
   const second = API.normalizeVideoInfo(data, 2);

@@ -3,7 +3,7 @@
  *
  * 字幕区三视图（原文 / 译文 / 双语）人人都有，翻译方向由字幕语种决定；
  * 「顺句」只给中文字幕，且与三视图可叠加（开着顺句时原文指顺句稿）。
- * 侧边栏是全窗口共享的，标签页查询都限定在本面板所属窗口内。
+ * 页内面板复用完整界面，每个 iframe 绑定自己的宿主 B 站标签页。
  */
 
 "use strict";
@@ -278,17 +278,42 @@ function parsePage(url) {
   return Number.isFinite(page) && page > 0 ? page : 1;
 }
 
+let pagePanelHostId = null;
+
 async function activeTab() {
+  if (pagePanelHostId !== null) return chrome.tabs.get(pagePanelHostId);
   const [tab] = await chrome.tabs.query({ active: true, windowId: state.windowId });
   return tab || null;
 }
 
-// 跟随当前标签页：换了视频就重新取字幕，不是播放页就回到提示态。
+function isBilibiliPage(value) {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") &&
+      (url.hostname === "bilibili.com" || url.hostname.endsWith(".bilibili.com"));
+  } catch {
+    return false;
+  }
+}
+
+let tabSyncSequence = 0;
+
+// 跟随宿主标签页：换视频取字幕，B 站非播放页显示引导。
+// 页内 iframe 随宿主页面切换自然显隐，不调用浏览器原生侧边栏。
 async function syncWithActiveTab({ force = false } = {}) {
+  const sequence = ++tabSyncSequence;
   const tab = await activeTab();
-  const bvid = parseBvid(tab?.url);
+  // 快速切换时，丢弃较早的标签查询结果，避免旧视频覆盖当前内容。
+  if (sequence !== tabSyncSequence) return;
+  // 新标签页正在建立或 URL 暂不可用时，等待后续 onUpdated 再判断。
+  if (!tab?.url) return;
+  if (!isBilibiliPage(tab.url)) return;
+  const bvid = parseBvid(tab.url);
 
   if (!bvid) {
+    clearTimeout(rewritePollTimer);
+    rewriteSyncVersion += 1;
+    state.aiTasks.rewrite = null;
     state.requestedLang = "";
     state.bvid = null;
     state.data = null;
@@ -303,6 +328,11 @@ async function syncWithActiveTab({ force = false } = {}) {
 
   const page = parsePage(tab.url);
   const videoChanged = bvid !== state.bvid || page !== state.page;
+  if (videoChanged) {
+    clearTimeout(rewritePollTimer);
+    rewriteSyncVersion += 1;
+    state.aiTasks.rewrite = null;
+  }
   if (videoChanged) state.requestedLang = "";
   const unchanged = !videoChanged && state.data;
   state.tabId = tab.id;
@@ -416,6 +446,7 @@ async function loadTranscript({ force = false, lang = "" } = {}) {
       analysisFailures: result.analysisFailures,
     });
     setView("ready");
+    await syncRewriteState();
   })();
 
   transcriptLoad = { key, promise };
@@ -836,6 +867,7 @@ function showSegmentNotice(message) {
 // 顺句只给中文字幕（外文字幕本来就带标点）；顺句和翻译任何一个在跑时
 // 两套控件都锁住，免得两轮改写互相踩对方的批次。
 function updateTranscriptControls(running) {
+  running ||= state.aiTasks.rewrite?.kind;
   const busy = Boolean(running);
 
   const button = el("polishBtn");
@@ -885,21 +917,14 @@ function repaintSegmentText(segmentIds) {
 // 顺句和翻译是同一套流程，差异集中在这张表里。
 const REWRITE_KINDS = Object.freeze({
   polish: {
-    action: "polishSegments",
     field: "polished",
     label: "顺句",
-    plan: (segments) => BILI_AI.planPunctuationBatches(segments),
   },
   translate: {
-    action: "translateSegments",
     field: "translated",
     label: "翻译",
-    plan: (segments) => BILI_AI.planTranslationBatches(segments),
   },
 });
-
-// 偶发失败（限流、超时抖动）自动补一轮前的等待。太短会撞回同一次限流窗口。
-const REWRITE_RETRY_DELAY_MS = 1500;
 
 async function togglePolish() {
   if (!state.data) return;
@@ -916,7 +941,10 @@ async function togglePolish() {
 async function setTranscriptMode(mode) {
   if (!state.data) return;
   if (!["original", "translated", "bilingual"].includes(mode)) return;
-  if (mode === state.transcriptMode) return;
+  if (mode === state.transcriptMode) {
+    if (mode !== "original" && !state.aiTasks.rewrite) await runRewrite("translate", state.polishRun);
+    return;
+  }
 
   state.transcriptMode = mode;
   state.polishRun += 1;
@@ -941,122 +969,79 @@ function orderFromPlayback(todo) {
   return [...ahead, ...behind];
 }
 
-async function runRewrite(kind, run) {
-  if (state.aiTasks.rewrite) return;
-  const task = REWRITE_KINDS[kind];
-  const segments = state.data?.segments || [];
-  const todo = segments.filter((segment) => !state[task.field][segment.id]);
-  if (!todo.length) {
-    updateTranscriptControls();
-    return;
-  }
+let rewritePollTimer = null;
+let rewriteSyncVersion = 0;
 
-  const taskId = await startAiTask(kind, {
-    bvid: state.bvid,
-    page: state.page,
-  });
-  if (!taskId) {
-    showSegmentNotice(`${task.label}任务已经在运行。`);
-    return;
-  }
-  state.aiTasks.rewrite = { id: taskId, kind, label: task.label };
-
-  const batches = task.plan(orderFromPlayback(todo));
-  const concurrency = (await loadSettings()).aiConcurrency;
-
-  showProgress("rewrite", 0, batches.length);
-  updateTranscriptControls(kind);
-
-  const runBatch = async (batch) => {
-    if (run !== state.polishRun) return null;
-    const result = await sendToBackground({
-      action: task.action,
-      taskId,
-      bvid: state.bvid,
-      page: state.page,
-      segmentIds: batch.map((segment) => segment.id),
-    });
-    if (!result?.success) throw new Error(result?.message || `${task.label}失败`);
-
-    // 每批一回来就刷到界面上，用户可以边生成边往下读。
-    if (run === state.polishRun) {
-      const done = result[task.field] || {};
-      Object.assign(state[task.field], done);
-      repaintSegmentText(Object.keys(done));
-    }
-    return result;
-  };
-
-  const results = await BILI_CONCURRENCY.mapWithConcurrency(
-    batches,
-    concurrency,
-    runBatch,
-    (done, total) => {
-      if (run === state.polishRun) {
-        showProgress("rewrite", done, total, `正在处理第 ${done}/${total} 批`);
-        sendToBackground({
-          action: "updateAiTaskProgress",
-          taskId,
-          done,
-          total,
-          phase: "generating",
-          message: `正在处理第 ${done}/${total} 批`,
-        }).catch(() => {});
-      }
-    },
-  );
-
-  // 偶发失败（限流、超时抖动）静默补一轮，别让用户手点。
-  // 全军覆没就不补了——那多半是配置错误，重试只会把同一个错误再撞一遍。
-  const failedIndexes = results
-    .map((result, index) => (result.status === "rejected" ? index : -1))
-    .filter((index) => index >= 0);
-  if (
-    failedIndexes.length &&
-    failedIndexes.length < batches.length &&
-    run === state.polishRun
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, REWRITE_RETRY_DELAY_MS));
-    const retried = await BILI_CONCURRENCY.mapWithConcurrency(
-      failedIndexes.map((index) => batches[index]),
-      concurrency,
-      runBatch,
-    );
-    failedIndexes.forEach((batchIndex, i) => {
-      if (retried[i].status === "fulfilled") results[batchIndex] = retried[i];
-    });
-  }
-
-  if (run !== state.polishRun) {
-    await finishRewriteTask(taskId, "canceled", "已取消");
-    return;
-  }
-  hideProgress("rewrite");
-
-  const failures = results.filter((result) => result.status === "rejected");
-  if (failures.length === batches.length) {
-    // 全失败多半是没配好或被限流，退回原文并说明原因。
-    if (kind === "polish") state.polishMode = false;
-    else state.transcriptMode = "original";
-    repaintSegmentText();
-    showSegmentNotice(failures[0].reason?.message || `${task.label}失败`);
-  } else if (failures.length) {
-    // 部分失败仍保留已成功的部分，剩下的再点一次即可补齐。
-    showSegmentNotice(`${failures.length} 批失败，再点一次「${task.label}」可以补齐。`);
+function applyRewriteTask(task) {
+  const spec = REWRITE_KINDS[task.kind];
+  if (!spec || task.key !== `${task.kind}:${state.bvid}:p${state.page}`) return;
+  if (task.state === "running") {
+    state.aiTasks.rewrite = { ...task, label: spec.label };
+    if (task.kind === "translate" && state.transcriptMode === "original") state.transcriptMode = "bilingual";
+    if (task.kind === "polish") state.polishMode = true;
+    showProgress("rewrite", task.done, task.total, task.message);
+  } else if (state.aiTasks.rewrite?.id === task.id) {
+    state.aiTasks.rewrite = null;
+    hideProgress("rewrite");
+    if (task.state === "failed") showSegmentNotice("部分内容生成失败，可再次启动补齐。");
   }
   updateTranscriptControls();
-  await finishRewriteTask(taskId, "completed", "已完成");
 }
 
-async function finishRewriteTask(taskId, taskState, message) {
-  if (state.aiTasks.rewrite?.id !== taskId) return;
-  await sendToBackground(
-    { action: "finishAiTask", taskId, state: taskState, message },
-    { idempotent: true },
-  ).catch(() => {});
-  state.aiTasks.rewrite = null;
-  hideProgress("rewrite");
-  updateTranscriptControls();
+async function syncRewriteState() {
+  const version = ++rewriteSyncVersion;
+  clearTimeout(rewritePollTimer);
+  const bvid = state.bvid, page = state.page;
+  if (!bvid || !state.data) return;
+  try {
+    const result = await sendToBackground({ action: "getRewriteState", bvid, page }, { idempotent: true });
+    if (version !== rewriteSyncVersion || bvid !== state.bvid || page !== state.page || !result?.success) return;
+    Object.assign(state.polished, result.polished || {});
+    Object.assign(state.translated, result.translated || {});
+    const running = result.tasks?.find((task) => task.state === "running");
+    if (running) applyRewriteTask(running);
+    else {
+      state.aiTasks.rewrite = null;
+      hideProgress("rewrite");
+      updateTranscriptControls();
+    }
+    repaintSegmentText();
+  } catch (_) {
+    // 短暂通信失败仍保留任务，下次查询后台；不重新提交付费请求。
+  } finally {
+    if (version === rewriteSyncVersion && bvid === state.bvid && page === state.page && state.aiTasks.rewrite) {
+      rewritePollTimer = setTimeout(() => syncRewriteState(), 2000);
+    }
+  }
+}
+
+async function runRewrite(kind, run) {
+  if (state.aiTasks.rewrite) return;
+  const spec = REWRITE_KINDS[kind];
+  const todo = (state.data?.segments || []).filter((s) => !state[spec.field][s.id]);
+  if (!todo.length) return;
+  const bvid = state.bvid, page = state.page;
+  const taskId = makeTaskId(kind);
+  state.aiTasks.rewrite = { id: taskId, kind, label: spec.label };
+  clearTimeout(rewritePollTimer);
+  rewritePollTimer = setTimeout(() => syncRewriteState(), 2000);
+  updateTranscriptControls(kind);
+  showProgress("rewrite", 0, 0, "正在准备…");
+  try {
+    const result = await sendToBackground({ action: "runRewriteTask", taskId, kind, bvid, page,
+      segmentIds: orderFromPlayback(todo).map((s) => s.id) });
+    if (bvid !== state.bvid || page !== state.page || run !== state.polishRun) return;
+    if (result?.attached) applyRewriteTask(result.task);
+    else {
+      Object.assign(state[spec.field], result?.[spec.field] || {});
+      if (!result?.success) showSegmentNotice(result?.message || `${spec.label}失败`);
+      repaintSegmentText();
+    }
+  } catch (_) {
+    if (bvid === state.bvid && page === state.page) showSegmentNotice("连接中断，正在检查后台任务。已完成内容会保留。");
+  } finally {
+    if (bvid === state.bvid && page === state.page) await syncRewriteState();
+  }
 }
 
 async function cancelRewrite() {
@@ -2419,11 +2404,37 @@ async function copyTranscript() {
   }
 }
 
-function exportTranscript() {
+function subtitlePublishDate(pubdate) {
+  const seconds = Number(pubdate);
+  if (!Number.isFinite(seconds) || seconds <= 0) return "未知日期";
+  // B 站发布日期按北京时间显示，不受用户电脑时区影响。
+  const date = new Date(seconds * 1000 + 8 * 60 * 60 * 1000);
+  return Number.isNaN(date.getTime()) ? "未知日期" : date.toISOString().slice(0, 10);
+}
+
+async function exportTranscript() {
   if (!state.data) return;
-  const title = state.data.videoInfo?.title || state.bvid;
-  const header = `${title}\n${state.data.videoInfo?.owner || ""}\nhttps://www.bilibili.com/video/${state.bvid}\n\n`;
-  downloadText(header + transcriptAsText(), `${sanitizeFilename(title)}.txt`, "text/plain;charset=utf-8");
+  // 在等待补充元数据前固定字幕和视频，避免用户切换视频后文件串台。
+  const data = state.data, bvid = state.bvid, page = state.page;
+  const text = transcriptAsText();
+  let info = data.videoInfo || {};
+  if (subtitlePublishDate(info.pubdate) === "未知日期" || typeof info.isUpowerExclusive !== "boolean") {
+    try {
+      const result = await withTimeout(sendToBackground({ action: "getExportVideoInfo", bvid, page },
+        { idempotent: true }), 10000, "视频信息获取超时");
+      if (result?.success && result.videoInfo) {
+        info = { ...info, ...result.videoInfo };
+        data.videoInfo = info;
+      }
+    } catch (_) { /* 离线或视频下架时仍可导出已缓存字幕。 */ }
+  }
+  const title = info.title || bvid;
+  const owner = info.owner || "未知博主";
+  const category = info.isUpowerExclusive === true ? "充电"
+    : info.isUpowerExclusive === false ? "普通" : "未知类型";
+  const filename = `${category}-${sanitizeFilename(owner)}-${subtitlePublishDate(info.pubdate)}-${sanitizeFilename(title)}.txt`;
+  const header = `${title}\n${info.owner || ""}\nhttps://www.bilibili.com/video/${bvid}\n\n`;
+  downloadText(header + text, filename, "text/plain;charset=utf-8");
 }
 
 function exportNotes() {
@@ -2618,16 +2629,27 @@ function setupEventListeners() {
   );
 
   chrome.tabs.onActivated.addListener(({ windowId }) => {
-    if (windowId === state.windowId) syncWithActiveTab();
+    if (pagePanelHostId === null && windowId === state.windowId) syncWithActiveTab();
   });
 
   // B 站换视频走 pushState，浏览器会以 changeInfo.url 的形式上报。
-  // 不比对 tabId：syncWithActiveTab 自己会解析当前活动标签页，没变就直接返回。
+  // 页内面板只监听自己的宿主；独立预览模式仍跟随活动标签页。
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (changeInfo.url) syncWithActiveTab();
+    if (changeInfo.url && (pagePanelHostId === null || tabId === pagePanelHostId)) syncWithActiveTab();
   });
 
   chrome.runtime.onMessage.addListener((message) => {
+    if (message?.action === "rewriteBatch" && message.bvid === state.bvid && message.page === state.page) {
+      const spec = REWRITE_KINDS[message.kind];
+      if (spec) {
+        Object.assign(state[spec.field], message.values || {});
+        repaintSegmentText(Object.keys(message.values || {}));
+      }
+    }
+    if (message?.action === "aiTaskChanged" && REWRITE_KINDS[message.task?.kind]) {
+      applyRewriteTask(message.task);
+      if (message.task.key === `${message.task.kind}:${state.bvid}:p${state.page}`) syncRewriteState();
+    }
     if (message?.action === "startDigestFromButton") syncWithActiveTab();
     if (message?.action === "noteSaved") {
       // 笔记页刷新列表；概览里金句按钮也同步成「已保存」——
@@ -2657,7 +2679,14 @@ function setupEventListeners() {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
-  state.windowId = (await chrome.windows.getCurrent()).id;
+  if (new URLSearchParams(window.location.search).get("embedded") === "1") {
+    const host = await sendToBackground({ action: "getPagePanelHost" });
+    if (!host?.success || !host.tab) return;
+    pagePanelHostId = host.tab.id;
+    state.windowId = host.tab.windowId;
+  } else {
+    state.windowId = (await chrome.windows.getCurrent()).id;
+  }
   // 「没有视频」的文案单一来源：idle 态与笔记页的空态都从这里取。
   el("idleTitle").textContent = NO_VIDEO_TITLE;
   el("idleText").textContent = NO_VIDEO_TEXT;
