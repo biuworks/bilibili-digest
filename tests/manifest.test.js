@@ -75,7 +75,8 @@ test("描述不超过 132 字符，且不宣传尚未实现的功能", () => {
 
   // 描述先于实现出现，就是在向用户承诺一个装完找不到的功能。
   // 认这个消息名而不是「translat」这几个字母：注释里提一句翻译不算接线。
-  const translationWired = readText("sidepanel.js").includes("translateSegments");
+  const translationWired = readText("sidepanel.js").includes('action: "runRewriteTask"')
+    && readText("background.js").includes("runRewriteQueue");
   if (!translationWired) {
     for (const field of [manifestDescription, readJson("package.json").description]) {
       assert.doesNotMatch(

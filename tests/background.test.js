@@ -189,11 +189,137 @@ function createBackground({
     panelOptions,
     panelOpens,
     events,
+    cacheStore,
     setTabs: (tabs) => {
       tabsToReturn = tabs;
     },
   };
 }
+
+function rewriteFixture(count = 8) {
+  return {
+    success: true, language: "zh-CN", videoInfo: { title: "生命周期回归" },
+    transcript: [{ from: 0, to: 1, content: "字幕" }],
+    segments: Array.from({ length: count }, (_, i) => ({
+      id: `s${i}`, start: i * 5, text: "这是需要处理的原始字幕内容".repeat(35),
+    })),
+  };
+}
+
+function rewriteReply(options, kind) {
+  const body = JSON.parse(options.body);
+  const payload = JSON.parse(body.messages.at(-1).content.split('\n').find((line) => line.startsWith('{"segments":[')));
+  return { segments: payload.segments.map((s) => ({ id: s.id,
+    text: kind === "translate" ? "This is the translated subtitle." : s.text + "。" })) };
+}
+
+async function until(predicate) {
+  const deadline = Date.now() + 5000;
+  while (!await predicate()) {
+    assert.ok(Date.now() < deadline, "等待后台任务超时");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+for (const kind of ["translate", "polish"]) {
+  for (const scenario of ["刷新页面", "整页导航", "关闭后重新打开"]) {
+    test(`${kind}: ${scenario}销毁真实面板 Worker 后后台完成所有批次，新面板可关联`, async (t) => {
+      const { Worker } = require("node:worker_threads");
+      const transcript = rewriteFixture();
+      if (kind === "translate") transcript.segments.forEach((s) => { s.text = "这是一段需要翻译的字幕。"; });
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      let calls = 0;
+      const ctx = createBackground({ cached: transcript, aiReply: async ({ options }) => {
+        calls++;
+        if (calls === 1) await gate;
+        return rewriteReply(options, kind);
+      } });
+      const workers = [];
+      t.after(async () => { release(); await Promise.all(workers.map((w) => w.terminate())); });
+      const open = (start) => {
+        const worker = new Worker(path.join(__dirname, "helpers/rewrite-ui-worker.js"), {
+          workerData: { transcript, bvid: BVID, kind, start },
+        });
+        workers.push(worker);
+        const ready = new Promise((resolve, reject) => {
+          worker.on("error", reject);
+          worker.on("message", (msg) => {
+            if (msg.ready) resolve(msg.state);
+            else if (msg.message) ctx.send(msg.message).then(
+              (result) => worker.postMessage({ id: msg.id, result }),
+              (error) => worker.postMessage({ id: msg.id, error: error.message }));
+          });
+        });
+        return { worker, ready };
+      };
+      const first = open(true);
+      await until(() => calls === 1);
+      await first.worker.terminate();
+      const reopened = open(false);
+      const attached = await reopened.ready;
+      assert.equal(attached.task.kind, kind);
+      const duplicate = await ctx.send({ action: "runRewriteTask", taskId: "duplicate", kind, bvid: BVID, page: 1 });
+      assert.equal(duplicate.attached, true);
+      assert.equal(calls, 1);
+      release();
+      await until(async () => (await ctx.send({ action: "getAiTasks" })).tasks.length === 0);
+      const snapshot = await ctx.send({ action: "getRewriteState", bvid: BVID, page: 1 });
+      assert.equal(Object.keys(snapshot[kind === "translate" ? "translated" : "polished"]).length, 8);
+      assert.ok(calls > 1, "必须实际执行后续批次");
+      const finalPanel = await open(false).ready;
+      assert.equal(finalPanel.task, null);
+      assert.equal(Object.keys(finalPanel[kind === "translate" ? "translated" : "polished"]).length, 8);
+    });
+  }
+}
+
+test("后台重启后没有僵尸任务，保留首批缓存并只补剩余分段", async () => {
+  const cached = rewriteFixture();
+  cached.translated = Object.fromEntries(cached.segments.slice(0, 4).map((s) => [s.id, "Saved translation"]));
+  const requested = [];
+  const ctx = createBackground({ cached, aiReply: ({ options }) => {
+    const reply = rewriteReply(options, "translate");
+    requested.push(...reply.segments.map((s) => s.id));
+    return reply;
+  } });
+  const result = await ctx.send({ action: "runRewriteTask", taskId: "restart", kind: "translate", bvid: BVID, page: 1 });
+  assert.equal(result.success, true);
+  assert.deepEqual(requested, ["s4", "s5", "s6", "s7"]);
+  assert.equal(Object.keys(result.translated).length, 8);
+  assert.equal((await ctx.send({ action: "getAiTasks" })).tasks.length, 0);
+});
+
+test("后台批次部分失败自动补一轮，全失败也释放任务", async () => {
+  let calls = 0;
+  const ctx = createBackground({ cached: rewriteFixture(), aiReply: ({ options }) => {
+    if (++calls === 1) return { segments: [] };
+    return rewriteReply(options, "translate");
+  } });
+  const result = await ctx.send({ action: "runRewriteTask", taskId: "retry", kind: "translate", bvid: BVID, page: 1 });
+  assert.equal(result.success, true);
+  assert.equal(Object.keys(result.translated).length, 8);
+  const failing = createBackground({ cached: rewriteFixture(), aiReply: { segments: [] } });
+  assert.equal((await failing.send({ action: "runRewriteTask", taskId: "fail", kind: "translate", bvid: BVID })).success, false);
+  assert.equal((await failing.send({ action: "getAiTasks" })).tasks.length, 0);
+});
+
+test("后台取消会阻止后续批次并释放任务", async () => {
+  let calls = 0, release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = createBackground({ cached: rewriteFixture(), aiReply: async ({ options }) => {
+    calls++;
+    await gate;
+    return rewriteReply(options, "translate");
+  } });
+  const pending = ctx.send({ action: "runRewriteTask", taskId: "cancel", kind: "translate", bvid: BVID });
+  await until(() => calls === 1);
+  await ctx.send({ action: "cancelAiTask", taskId: "cancel" });
+  release();
+  assert.equal((await pending).success, false);
+  assert.equal(calls, 1);
+  assert.equal((await ctx.send({ action: "getAiTasks" })).tasks.length, 0);
+});
 
 // 笔记的正牌后端在沙箱的假 IndexedDB 里，用同一套真实驱动读出来断言。
 function notesRepository(idb) {

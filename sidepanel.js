@@ -311,6 +311,9 @@ async function syncWithActiveTab({ force = false } = {}) {
   const bvid = parseBvid(tab.url);
 
   if (!bvid) {
+    clearTimeout(rewritePollTimer);
+    rewriteSyncVersion += 1;
+    state.aiTasks.rewrite = null;
     state.requestedLang = "";
     state.bvid = null;
     state.data = null;
@@ -325,6 +328,11 @@ async function syncWithActiveTab({ force = false } = {}) {
 
   const page = parsePage(tab.url);
   const videoChanged = bvid !== state.bvid || page !== state.page;
+  if (videoChanged) {
+    clearTimeout(rewritePollTimer);
+    rewriteSyncVersion += 1;
+    state.aiTasks.rewrite = null;
+  }
   if (videoChanged) state.requestedLang = "";
   const unchanged = !videoChanged && state.data;
   state.tabId = tab.id;
@@ -438,6 +446,7 @@ async function loadTranscript({ force = false, lang = "" } = {}) {
       analysisFailures: result.analysisFailures,
     });
     setView("ready");
+    await syncRewriteState();
   })();
 
   transcriptLoad = { key, promise };
@@ -858,6 +867,7 @@ function showSegmentNotice(message) {
 // 顺句只给中文字幕（外文字幕本来就带标点）；顺句和翻译任何一个在跑时
 // 两套控件都锁住，免得两轮改写互相踩对方的批次。
 function updateTranscriptControls(running) {
+  running ||= state.aiTasks.rewrite?.kind;
   const busy = Boolean(running);
 
   const button = el("polishBtn");
@@ -907,21 +917,14 @@ function repaintSegmentText(segmentIds) {
 // 顺句和翻译是同一套流程，差异集中在这张表里。
 const REWRITE_KINDS = Object.freeze({
   polish: {
-    action: "polishSegments",
     field: "polished",
     label: "顺句",
-    plan: (segments) => BILI_AI.planPunctuationBatches(segments),
   },
   translate: {
-    action: "translateSegments",
     field: "translated",
     label: "翻译",
-    plan: (segments) => BILI_AI.planTranslationBatches(segments),
   },
 });
-
-// 偶发失败（限流、超时抖动）自动补一轮前的等待。太短会撞回同一次限流窗口。
-const REWRITE_RETRY_DELAY_MS = 1500;
 
 async function togglePolish() {
   if (!state.data) return;
@@ -938,7 +941,10 @@ async function togglePolish() {
 async function setTranscriptMode(mode) {
   if (!state.data) return;
   if (!["original", "translated", "bilingual"].includes(mode)) return;
-  if (mode === state.transcriptMode) return;
+  if (mode === state.transcriptMode) {
+    if (mode !== "original" && !state.aiTasks.rewrite) await runRewrite("translate", state.polishRun);
+    return;
+  }
 
   state.transcriptMode = mode;
   state.polishRun += 1;
@@ -963,122 +969,79 @@ function orderFromPlayback(todo) {
   return [...ahead, ...behind];
 }
 
-async function runRewrite(kind, run) {
-  if (state.aiTasks.rewrite) return;
-  const task = REWRITE_KINDS[kind];
-  const segments = state.data?.segments || [];
-  const todo = segments.filter((segment) => !state[task.field][segment.id]);
-  if (!todo.length) {
-    updateTranscriptControls();
-    return;
-  }
+let rewritePollTimer = null;
+let rewriteSyncVersion = 0;
 
-  const taskId = await startAiTask(kind, {
-    bvid: state.bvid,
-    page: state.page,
-  });
-  if (!taskId) {
-    showSegmentNotice(`${task.label}任务已经在运行。`);
-    return;
-  }
-  state.aiTasks.rewrite = { id: taskId, kind, label: task.label };
-
-  const batches = task.plan(orderFromPlayback(todo));
-  const concurrency = (await loadSettings()).aiConcurrency;
-
-  showProgress("rewrite", 0, batches.length);
-  updateTranscriptControls(kind);
-
-  const runBatch = async (batch) => {
-    if (run !== state.polishRun) return null;
-    const result = await sendToBackground({
-      action: task.action,
-      taskId,
-      bvid: state.bvid,
-      page: state.page,
-      segmentIds: batch.map((segment) => segment.id),
-    });
-    if (!result?.success) throw new Error(result?.message || `${task.label}失败`);
-
-    // 每批一回来就刷到界面上，用户可以边生成边往下读。
-    if (run === state.polishRun) {
-      const done = result[task.field] || {};
-      Object.assign(state[task.field], done);
-      repaintSegmentText(Object.keys(done));
-    }
-    return result;
-  };
-
-  const results = await BILI_CONCURRENCY.mapWithConcurrency(
-    batches,
-    concurrency,
-    runBatch,
-    (done, total) => {
-      if (run === state.polishRun) {
-        showProgress("rewrite", done, total, `正在处理第 ${done}/${total} 批`);
-        sendToBackground({
-          action: "updateAiTaskProgress",
-          taskId,
-          done,
-          total,
-          phase: "generating",
-          message: `正在处理第 ${done}/${total} 批`,
-        }).catch(() => {});
-      }
-    },
-  );
-
-  // 偶发失败（限流、超时抖动）静默补一轮，别让用户手点。
-  // 全军覆没就不补了——那多半是配置错误，重试只会把同一个错误再撞一遍。
-  const failedIndexes = results
-    .map((result, index) => (result.status === "rejected" ? index : -1))
-    .filter((index) => index >= 0);
-  if (
-    failedIndexes.length &&
-    failedIndexes.length < batches.length &&
-    run === state.polishRun
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, REWRITE_RETRY_DELAY_MS));
-    const retried = await BILI_CONCURRENCY.mapWithConcurrency(
-      failedIndexes.map((index) => batches[index]),
-      concurrency,
-      runBatch,
-    );
-    failedIndexes.forEach((batchIndex, i) => {
-      if (retried[i].status === "fulfilled") results[batchIndex] = retried[i];
-    });
-  }
-
-  if (run !== state.polishRun) {
-    await finishRewriteTask(taskId, "canceled", "已取消");
-    return;
-  }
-  hideProgress("rewrite");
-
-  const failures = results.filter((result) => result.status === "rejected");
-  if (failures.length === batches.length) {
-    // 全失败多半是没配好或被限流，退回原文并说明原因。
-    if (kind === "polish") state.polishMode = false;
-    else state.transcriptMode = "original";
-    repaintSegmentText();
-    showSegmentNotice(failures[0].reason?.message || `${task.label}失败`);
-  } else if (failures.length) {
-    // 部分失败仍保留已成功的部分，剩下的再点一次即可补齐。
-    showSegmentNotice(`${failures.length} 批失败，再点一次「${task.label}」可以补齐。`);
+function applyRewriteTask(task) {
+  const spec = REWRITE_KINDS[task.kind];
+  if (!spec || task.key !== `${task.kind}:${state.bvid}:p${state.page}`) return;
+  if (task.state === "running") {
+    state.aiTasks.rewrite = { ...task, label: spec.label };
+    if (task.kind === "translate" && state.transcriptMode === "original") state.transcriptMode = "bilingual";
+    if (task.kind === "polish") state.polishMode = true;
+    showProgress("rewrite", task.done, task.total, task.message);
+  } else if (state.aiTasks.rewrite?.id === task.id) {
+    state.aiTasks.rewrite = null;
+    hideProgress("rewrite");
+    if (task.state === "failed") showSegmentNotice("部分内容生成失败，可再次启动补齐。");
   }
   updateTranscriptControls();
-  await finishRewriteTask(taskId, "completed", "已完成");
 }
 
-async function finishRewriteTask(taskId, taskState, message) {
-  if (state.aiTasks.rewrite?.id !== taskId) return;
-  await sendToBackground(
-    { action: "finishAiTask", taskId, state: taskState, message },
-    { idempotent: true },
-  ).catch(() => {});
-  state.aiTasks.rewrite = null;
-  hideProgress("rewrite");
-  updateTranscriptControls();
+async function syncRewriteState() {
+  const version = ++rewriteSyncVersion;
+  clearTimeout(rewritePollTimer);
+  const bvid = state.bvid, page = state.page;
+  if (!bvid || !state.data) return;
+  try {
+    const result = await sendToBackground({ action: "getRewriteState", bvid, page }, { idempotent: true });
+    if (version !== rewriteSyncVersion || bvid !== state.bvid || page !== state.page || !result?.success) return;
+    Object.assign(state.polished, result.polished || {});
+    Object.assign(state.translated, result.translated || {});
+    const running = result.tasks?.find((task) => task.state === "running");
+    if (running) applyRewriteTask(running);
+    else {
+      state.aiTasks.rewrite = null;
+      hideProgress("rewrite");
+      updateTranscriptControls();
+    }
+    repaintSegmentText();
+  } catch (_) {
+    // 短暂通信失败仍保留任务，下次查询后台；不重新提交付费请求。
+  } finally {
+    if (version === rewriteSyncVersion && bvid === state.bvid && page === state.page && state.aiTasks.rewrite) {
+      rewritePollTimer = setTimeout(() => syncRewriteState(), 2000);
+    }
+  }
+}
+
+async function runRewrite(kind, run) {
+  if (state.aiTasks.rewrite) return;
+  const spec = REWRITE_KINDS[kind];
+  const todo = (state.data?.segments || []).filter((s) => !state[spec.field][s.id]);
+  if (!todo.length) return;
+  const bvid = state.bvid, page = state.page;
+  const taskId = makeTaskId(kind);
+  state.aiTasks.rewrite = { id: taskId, kind, label: spec.label };
+  clearTimeout(rewritePollTimer);
+  rewritePollTimer = setTimeout(() => syncRewriteState(), 2000);
+  updateTranscriptControls(kind);
+  showProgress("rewrite", 0, 0, "正在准备…");
+  try {
+    const result = await sendToBackground({ action: "runRewriteTask", taskId, kind, bvid, page,
+      segmentIds: orderFromPlayback(todo).map((s) => s.id) });
+    if (bvid !== state.bvid || page !== state.page || run !== state.polishRun) return;
+    if (result?.attached) applyRewriteTask(result.task);
+    else {
+      Object.assign(state[spec.field], result?.[spec.field] || {});
+      if (!result?.success) showSegmentNotice(result?.message || `${spec.label}失败`);
+      repaintSegmentText();
+    }
+  } catch (_) {
+    if (bvid === state.bvid && page === state.page) showSegmentNotice("连接中断，正在检查后台任务。已完成内容会保留。");
+  } finally {
+    if (bvid === state.bvid && page === state.page) await syncRewriteState();
+  }
 }
 
 async function cancelRewrite() {
@@ -2650,6 +2613,17 @@ function setupEventListeners() {
   });
 
   chrome.runtime.onMessage.addListener((message) => {
+    if (message?.action === "rewriteBatch" && message.bvid === state.bvid && message.page === state.page) {
+      const spec = REWRITE_KINDS[message.kind];
+      if (spec) {
+        Object.assign(state[spec.field], message.values || {});
+        repaintSegmentText(Object.keys(message.values || {}));
+      }
+    }
+    if (message?.action === "aiTaskChanged" && REWRITE_KINDS[message.task?.kind]) {
+      applyRewriteTask(message.task);
+      if (message.task.key === `${message.task.kind}:${state.bvid}:p${state.page}`) syncRewriteState();
+    }
     if (message?.action === "startDigestFromButton") syncWithActiveTab();
     if (message?.action === "noteSaved") {
       // 笔记页刷新列表；概览里金句按钮也同步成「已保存」——

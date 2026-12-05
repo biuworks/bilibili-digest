@@ -403,6 +403,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.action === "runRewriteTask") {
+    if (!["polish", "translate"].includes(message.kind) || !BILI_API.parseBvid(message.bvid)) {
+      sendResponse({ success: false, message: "改写任务参数无效。" });
+      return false;
+    }
+    const started = startAiTask(message);
+    if (!started.success) {
+      sendResponse(started.error === "TASK_ALREADY_RUNNING"
+        ? { success: true, attached: true, task: started.task } : started);
+      return false;
+    }
+    // 整个队列属于后台事件；面板消息端口消失不会停止后续批次或收尾。
+    runManagedAiOperation(message.taskId,
+      (signal) => runRewriteQueue(message, signal), { autoFinish: true })
+      .then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === "getRewriteState") {
+    BILI_CACHE.load(message.bvid, { page: message.page || 1 }).then((cached) => {
+      sendResponse({ success: true,
+        tasks: aiTasks.list().filter((task) =>
+          ["polish", "translate"].some((kind) => task.key === aiTaskKey({ ...message, kind }))),
+        polished: cached?.polished || {}, translated: cached?.translated || {} });
+    }).catch(() => sendResponse({ success: false }));
+    return true;
+  }
+
   if (message?.action === "startAiTask") {
     sendResponse(startAiTask(message));
     return false;
@@ -1094,4 +1122,48 @@ async function handleCheckVideoAvailable(bvidInput) {
     }
     return { available: true };
   }
+}
+
+// 不能由 iframe 驱动批次：网页卸载会让下一批和 finally 一起消失。
+async function runRewriteQueue(message, signal) {
+  const { kind, bvid, taskId } = message;
+  const page = message.page || 1;
+  const spec = REWRITE_TASKS[kind];
+  const transcript = await ensureTranscript(bvid, page);
+  if (!transcript.success) return transcript;
+  const cached = await BILI_CACHE.load(bvid, { page });
+  const byId = new Map(transcript.segments.map((segment) => [segment.id, segment]));
+  const ordered = [...new Set(message.segmentIds || transcript.segments.map((s) => s.id))]
+    .map((id) => byId.get(id)).filter((s) => s && !cached?.[spec.cacheKey]?.[s.id]);
+  const batches = kind === "translate" ? BILI_AI.planTranslationBatches(ordered)
+    : BILI_AI.planPunctuationBatches(ordered);
+  const settings = await getSettings();
+  aiTasks.progress(taskId, { done: 0, total: batches.length, phase: "generating", message: "正在处理字幕…" });
+  const execute = async (batch) => {
+    throwIfTaskCanceled(signal);
+    const result = await handleSegmentRewrite(kind, bvid, {
+      page, signal, segmentIds: batch.map((s) => s.id),
+    });
+    if (!result.success) throw new Error(result.message || "改写失败");
+    chrome.runtime.sendMessage({ action: "rewriteBatch", bvid, page, taskId, kind,
+      values: result[spec.cacheKey] }).catch(() => {});
+    if (batch.some((s) => !result[spec.cacheKey]?.[s.id])) throw new Error("部分分段未返回有效结果");
+    return result;
+  };
+  const results = await BILI_CONCURRENCY.mapWithConcurrency(batches, settings.aiConcurrency,
+    execute, (done, total) => aiTasks.progress(taskId, {
+      done, total, phase: "generating", message: `正在处理第 ${done}/${total} 批`,
+    }));
+  const failed = results.map((r, i) => r.status === "rejected" ? i : -1).filter((i) => i >= 0);
+  if (failed.length && failed.length < batches.length && !signal.aborted) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const retried = await BILI_CONCURRENCY.mapWithConcurrency(failed.map((i) => batches[i]),
+      settings.aiConcurrency, execute);
+    failed.forEach((index, i) => { results[index] = retried[i]; });
+  }
+  throwIfTaskCanceled(signal);
+  const failures = results.filter((r) => r.status === "rejected");
+  const saved = await BILI_CACHE.load(bvid, { page });
+  return { success: !failures.length, [spec.cacheKey]: saved?.[spec.cacheKey] || {},
+    message: failures.length ? `${failures.length} 批失败，可再次启动补齐。` : "已完成" };
 }

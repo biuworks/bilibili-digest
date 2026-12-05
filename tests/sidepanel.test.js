@@ -166,7 +166,7 @@ function createContext({
               failedChunks: 0,
             };
           }
-          if (message.action === "translateSegments") {
+          if (message.action === "runRewriteTask") {
             const translated = {};
             for (const id of message.segmentIds) translated[id] = `${id} 的译文`;
             return { success: true, translated };
@@ -213,7 +213,7 @@ function createContext({
   // 所以在末尾追加一行，从同一个词法作用域里把要测的绑定递出来。
   const source = fs.readFileSync(path.join(ROOT, "sidepanel.js"), "utf8");
   vm.runInContext(
-    `${source}\n;globalThis.__api = { state, loadTranscript, switchSubtitleLang, syncWithActiveTab, setupEventListeners, setHost: id => { pagePanelHostId = id; }, analyze, cancelAnalysis, cancelRewrite, segmentDisplayText, paintSegmentText, setTranscriptMode, selectionContext, onSelectionChange, applySearchFilter, updateFollowPill, jumpToActive, closeSearch, renderNoteCard, playNote, loadNotes, syncQuoteButtonsWithNotes, exportNotes, exportLearning, renderNotes, applyNotesSearch, renderAnalysis, sendToBackground, submitQuestion, onQaButtonClick, switchTab, appendAnswerText };`,
+    `${source}\n;globalThis.__api = { state, togglePolish, syncRewriteState, loadTranscript, switchSubtitleLang, syncWithActiveTab, setupEventListeners, setHost: id => { pagePanelHostId = id; }, analyze, cancelAnalysis, cancelRewrite, segmentDisplayText, paintSegmentText, setTranscriptMode, selectionContext, onSelectionChange, applySearchFilter, updateFollowPill, jumpToActive, closeSearch, renderNoteCard, playNote, loadNotes, syncQuoteButtonsWithNotes, exportNotes, exportLearning, renderNotes, applyNotesSearch, renderAnalysis, sendToBackground, submitQuestion, onQaButtonClick, switchTab, appendAnswerText };`,
     context,
   );
 
@@ -234,6 +234,39 @@ const SEGMENTS = [
   { id: "s1", start: 0, text: "第一段原文" },
   { id: "s2", start: 5, text: "第二段原文" },
 ];
+
+test("重新加载面板关联后台任务，后台消失后恢复可操作并保留缓存", async () => {
+  let tasks = [{ id: "existing", kind: "translate", key: "translate:BV1xx411c7mD:p1",
+    state: "running", done: 1, total: 2, message: "处理中" }];
+  const ctx = createContext({ transcript: transcriptResult(), replies: {
+    getRewriteState: () => ({ success: true, tasks, translated: { s1: "保存的译文" } }),
+  } });
+  ctx.state.bvid = "BV1xx411c7mD";
+  await ctx.loadTranscript();
+  assert.equal(ctx.state.aiTasks.rewrite.id, "existing");
+  assert.equal(ctx.el("rewriteStopBtn").hidden, false);
+  tasks = [];
+  await ctx.syncRewriteState();
+  assert.equal(ctx.state.aiTasks.rewrite, null);
+  assert.equal(ctx.el("rewriteStopBtn").hidden, true);
+  assert.equal(ctx.state.translated.s1, "保存的译文");
+  await ctx.setTranscriptMode("bilingual");
+  const request = ctx.sent.find((m) => m.action === "runRewriteTask");
+  assert.deepEqual(Array.from(request.segmentIds), ["s2"]);
+});
+
+test("切换视频后旧任务快照不会覆盖新视频字幕", async () => {
+  const ctx = createContext({ transcript: transcriptResult() });
+  ctx.state.bvid = "BV1xx411c7mD";
+  await ctx.loadTranscript();
+  let release;
+  ctx.chrome.runtime.sendMessage = () => new Promise((resolve) => { release = resolve; });
+  const pending = ctx.syncRewriteState();
+  ctx.state.bvid = "BV1yy411c7mD";
+  release({ success: true, tasks: [], translated: { s1: "旧视频译文" } });
+  await pending;
+  assert.equal(ctx.state.translated.s1, undefined);
+});
 
 const ANALYSIS = {
   chapters: [
@@ -920,7 +953,7 @@ test("中文字幕切译文会发翻译请求（方向由 background 定）", as
   await ctx.setTranscriptMode("translated");
 
   assert.ok(
-    ctx.sent.some((message) => message.action === "translateSegments"),
+    ctx.sent.some((message) => message.action === "runRewriteTask"),
     "中文视频切译文视图也应该走同一条翻译链路",
   );
 });
@@ -1003,7 +1036,7 @@ test("切到译文视图会去翻译，结果回填进 state", async () => {
   assert.equal(ctx.state.translated.s1, "s1 的译文");
   assert.equal(ctx.segmentDisplayText(SEGMENTS[0]), "s1 的译文");
   assert.ok(
-    ctx.sent.some((message) => message.action === "translateSegments"),
+    ctx.sent.some((message) => message.action === "runRewriteTask"),
     "切到译文视图却没发翻译请求",
   );
 });
@@ -1014,13 +1047,13 @@ test("切回原文不再发翻译请求", async () => {
   await ctx.loadTranscript();
   await ctx.setTranscriptMode("translated");
 
-  const before = ctx.sent.filter((m) => m.action === "translateSegments").length;
+  const before = ctx.sent.filter((m) => m.action === "runRewriteTask").length;
   await ctx.setTranscriptMode("original");
 
   assert.equal(ctx.state.transcriptMode, "original");
   assert.equal(ctx.segmentDisplayText(SEGMENTS[0]), "第一段原文");
   assert.equal(
-    ctx.sent.filter((m) => m.action === "translateSegments").length,
+    ctx.sent.filter((m) => m.action === "runRewriteTask").length,
     before,
     "切回原文只是换个显示方式，不该再花钱",
   );
@@ -1036,7 +1069,7 @@ test("已经翻过的分段不会再翻第二次", async () => {
   await ctx.setTranscriptMode("translated");
 
   assert.equal(
-    ctx.sent.filter((m) => m.action === "translateSegments").length,
+    ctx.sent.filter((m) => m.action === "runRewriteTask").length,
     0,
     "缓存里全都有了还去请求，等于白花钱",
   );
@@ -1052,9 +1085,9 @@ test("翻译从正在看的位置开始，前面的稍后环绕补齐", async ()
   ctx.state.activeIndex = 1;
   await ctx.setTranscriptMode("translated");
 
-  const first = ctx.sent.find((m) => m.action === "translateSegments");
+  const first = ctx.sent.find((m) => m.action === "runRewriteTask");
   assert.deepEqual(
-    first.segmentIds,
+    Array.from(first.segmentIds),
     ["s2", "s1"],
     "眼前这一段应该排在最前，否则长视频里用户要等前面全部翻完",
   );
@@ -1063,50 +1096,7 @@ test("翻译从正在看的位置开始，前面的稍后环绕补齐", async ()
   assert.equal(ctx.state.translated.s2, "s2 的译文");
 });
 
-test("偶发失败的批次会自动补一轮，不用用户手点", async () => {
-  // 5 段会被切成 2 批（每批最多 4 段），好让「部分失败」成立。
-  const many = Array.from({ length: 5 }, (_, i) => ({
-    id: `s${i + 1}`,
-    start: i * 5,
-    text: `第 ${i + 1} 段原文`,
-  }));
-  const ctx = createContext({
-    transcript: {
-      success: true,
-      segments: many,
-      videoInfo: { title: "标题", owner: "UP主" },
-      language: "en-US",
-    },
-  });
-  ctx.state.bvid = "BV1xx411c7mD";
-  await ctx.loadTranscript();
-
-  // 第一个翻译批次模拟限流失败，之后恢复正常。
-  const original = ctx.chrome.runtime.sendMessage;
-  let failedOnce = false;
-  ctx.chrome.runtime.sendMessage = async (message) => {
-    if (message.action === "translateSegments" && !failedOnce) {
-      failedOnce = true;
-      return { success: false, message: "限流" };
-    }
-    return original(message);
-  };
-
-  await ctx.setTranscriptMode("translated");
-
-  for (const segment of many) {
-    assert.ok(
-      ctx.state.translated[segment.id],
-      `${segment.id} 在自动补一轮之后仍然没有译文`,
-    );
-  }
-  assert.ok(
-    !ctx.el("segmentCount").textContent.includes("批失败"),
-    "补齐之后不该再让用户手点补齐",
-  );
-});
-
-test("字幕改写可停止，取消后不再继续启动新批次", async () => {
+test("字幕改写将完整任务交给后台，停止按钮发送取消", async () => {
   const ctx = createContext({ transcript: transcriptResult() });
   ctx.state.bvid = NOTE.bvid;
   await ctx.loadTranscript();
@@ -1119,7 +1109,7 @@ test("字幕改写可停止，取消后不再继续启动新批次", async () =>
     if (message.action === "startAiTask") {
       return { success: true, task: { id: message.taskId, state: "running" } };
     }
-    if (message.action === "translateSegments") {
+    if (message.action === "runRewriteTask") {
       await gate;
       return { success: false, error: "TASK_CANCELED", message: "任务已取消。" };
     }
@@ -1137,8 +1127,8 @@ test("字幕改写可停止，取消后不再继续启动新批次", async () =>
   await ctx.cancelRewrite();
   await pending;
 
-  assert.equal(ctx.sent.filter((message) => message.action === "startAiTask").length, 1);
-  assert.equal(ctx.sent.filter((message) => message.action === "translateSegments").length, 1);
+  assert.equal(ctx.sent.filter((message) => message.action === "startAiTask").length, 0);
+  assert.equal(ctx.sent.filter((message) => message.action === "runRewriteTask").length, 1);
   assert.equal(ctx.sent.filter((message) => message.action === "cancelAiTask").length, 1);
   assert.equal(ctx.state.transcriptMode, "original");
 });
