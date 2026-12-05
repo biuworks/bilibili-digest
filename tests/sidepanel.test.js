@@ -213,7 +213,7 @@ function createContext({
   // 所以在末尾追加一行，从同一个词法作用域里把要测的绑定递出来。
   const source = fs.readFileSync(path.join(ROOT, "sidepanel.js"), "utf8");
   vm.runInContext(
-    `${source}\n;globalThis.__api = { state, togglePolish, syncRewriteState, loadTranscript, switchSubtitleLang, syncWithActiveTab, setupEventListeners, setHost: id => { pagePanelHostId = id; }, analyze, cancelAnalysis, cancelRewrite, segmentDisplayText, paintSegmentText, setTranscriptMode, selectionContext, onSelectionChange, applySearchFilter, updateFollowPill, jumpToActive, closeSearch, renderNoteCard, playNote, loadNotes, syncQuoteButtonsWithNotes, exportNotes, exportLearning, renderNotes, applyNotesSearch, renderAnalysis, sendToBackground, submitQuestion, onQaButtonClick, switchTab, appendAnswerText };`,
+    `${source}\n;globalThis.__api = { state, togglePolish, syncRewriteState, loadTranscript, switchSubtitleLang, syncWithActiveTab, setupEventListeners, setHost: id => { pagePanelHostId = id; }, analyze, cancelAnalysis, cancelRewrite, segmentDisplayText, paintSegmentText, setTranscriptMode, selectionContext, onSelectionChange, applySearchFilter, updateFollowPill, jumpToActive, closeSearch, renderNoteCard, playNote, loadNotes, syncQuoteButtonsWithNotes, exportNotes, exportLearning, exportTranscript, renderNotes, applyNotesSearch, renderAnalysis, sendToBackground, submitQuestion, onQaButtonClick, switchTab, appendAnswerText };`,
     context,
   );
 
@@ -234,6 +234,44 @@ const SEGMENTS = [
   { id: "s1", start: 0, text: "第一段原文" },
   { id: "s2", start: 5, text: "第二段原文" },
 ];
+
+test("字幕导出采用博主名-北京时间发布日期-标题，替换文件名非法字符", async () => {
+  const ctx = createContext({ transcript: transcriptResult({ videoInfo: {
+    owner: "博主/甲", title: "视频:标题", pubdate: Date.parse("2026-12-02T16:30:00Z") / 1000,
+    isUpowerExclusive: false,
+  } }) });
+  ctx.state.bvid = "BV1xx411c7mD";
+  await ctx.loadTranscript();
+  await ctx.exportTranscript();
+  assert.equal(ctx.downloads[0].download, "普通-博主_甲-2026-12-03-视频_标题.txt");
+  assert.equal(ctx.sent.some((m) => m.action === "getExportVideoInfo"), false);
+});
+
+test("旧缓存导出补取发布日期，等待期间切视频也不会混用标题", async () => {
+  let release;
+  const ctx = createContext({ transcript: transcriptResult(), replies: {
+    getExportVideoInfo: () => new Promise((resolve) => { release = resolve; }),
+  } });
+  ctx.state.bvid = "BV1xx411c7mD";
+  await ctx.loadTranscript();
+  const pending = ctx.exportTranscript();
+  ctx.state.bvid = "BV1yy411c7mD";
+  ctx.state.data = { videoInfo: { title: "新视频" }, segments: [] };
+  release({ success: true, videoInfo: { owner: "旧博主", title: "旧视频", pubdate: 1796256000, isUpowerExclusive: true } });
+  await pending;
+  assert.equal(ctx.downloads[0].download, "充电-旧博主-2026-12-03-旧视频.txt");
+  assert.equal(ctx.state.data.videoInfo.title, "新视频");
+});
+
+test("缺少发布日期且网络失败时仍可导出字幕", async () => {
+  const ctx = createContext({ transcript: transcriptResult({ videoInfo: { title: "标题" } }), replies: {
+    getExportVideoInfo: { success: false },
+  } });
+  ctx.state.bvid = "BV1xx411c7mD";
+  await ctx.loadTranscript();
+  await ctx.exportTranscript();
+  assert.equal(ctx.downloads[0].download, "未知类型-未知博主-未知日期-标题.txt");
+});
 
 test("重新加载面板关联后台任务，后台消失后恢复可操作并保留缓存", async () => {
   let tasks = [{ id: "existing", kind: "translate", key: "translate:BV1xx411c7mD:p1",

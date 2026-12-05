@@ -436,6 +436,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (message?.action === "getExportVideoInfo") {
+    (async () => {
+      const bvid = BILI_API.parseBvid(message.bvid);
+      if (!bvid) return { success: false };
+      const page = Number(message.page) > 0 ? Math.floor(Number(message.page)) : 1;
+      const videoInfo = await BILI_API.fetchVideoInfo(bvid, { page });
+      if (await BILI_CACHE.load(bvid, { page })) {
+        await updateCache(bvid, page, (current) => ({ ...current, videoInfo }));
+      }
+      return { success: true, videoInfo };
+    })().then(sendResponse).catch(() => sendResponse({ success: false }));
+    return true;
+  }
+
   if (message?.action === "getAiTasks") {
     sendResponse({ success: true, tasks: aiTasks.list() });
     return false;

@@ -2404,11 +2404,37 @@ async function copyTranscript() {
   }
 }
 
-function exportTranscript() {
+function subtitlePublishDate(pubdate) {
+  const seconds = Number(pubdate);
+  if (!Number.isFinite(seconds) || seconds <= 0) return "未知日期";
+  // B 站发布日期按北京时间显示，不受用户电脑时区影响。
+  const date = new Date(seconds * 1000 + 8 * 60 * 60 * 1000);
+  return Number.isNaN(date.getTime()) ? "未知日期" : date.toISOString().slice(0, 10);
+}
+
+async function exportTranscript() {
   if (!state.data) return;
-  const title = state.data.videoInfo?.title || state.bvid;
-  const header = `${title}\n${state.data.videoInfo?.owner || ""}\nhttps://www.bilibili.com/video/${state.bvid}\n\n`;
-  downloadText(header + transcriptAsText(), `${sanitizeFilename(title)}.txt`, "text/plain;charset=utf-8");
+  // 在等待补充元数据前固定字幕和视频，避免用户切换视频后文件串台。
+  const data = state.data, bvid = state.bvid, page = state.page;
+  const text = transcriptAsText();
+  let info = data.videoInfo || {};
+  if (subtitlePublishDate(info.pubdate) === "未知日期" || typeof info.isUpowerExclusive !== "boolean") {
+    try {
+      const result = await withTimeout(sendToBackground({ action: "getExportVideoInfo", bvid, page },
+        { idempotent: true }), 10000, "视频信息获取超时");
+      if (result?.success && result.videoInfo) {
+        info = { ...info, ...result.videoInfo };
+        data.videoInfo = info;
+      }
+    } catch (_) { /* 离线或视频下架时仍可导出已缓存字幕。 */ }
+  }
+  const title = info.title || bvid;
+  const owner = info.owner || "未知博主";
+  const category = info.isUpowerExclusive === true ? "充电"
+    : info.isUpowerExclusive === false ? "普通" : "未知类型";
+  const filename = `${category}-${sanitizeFilename(owner)}-${subtitlePublishDate(info.pubdate)}-${sanitizeFilename(title)}.txt`;
+  const header = `${title}\n${info.owner || ""}\nhttps://www.bilibili.com/video/${bvid}\n\n`;
+  downloadText(header + text, filename, "text/plain;charset=utf-8");
 }
 
 function exportNotes() {

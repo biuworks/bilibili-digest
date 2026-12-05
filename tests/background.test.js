@@ -206,6 +206,18 @@ function rewriteFixture(count = 8) {
   };
 }
 
+test("导出补充视频信息保留缓存字幕与已有译文", async () => {
+  const cached = rewriteFixture();
+  cached.translated = { s0: "保存的译文" };
+  const ctx = createBackground({ cached });
+  const result = await ctx.send({ action: "getExportVideoInfo", bvid: BVID, page: 1 });
+  assert.equal(result.success, true);
+  assert.equal(result.videoInfo.title, "标题");
+  assert.equal(ctx.cacheStore[`${BVID}:1`].translated.s0, "保存的译文");
+  assert.equal(ctx.cacheStore[`${BVID}:1`].segments.length, 8);
+  assert.equal((await ctx.send({ action: "getExportVideoInfo", bvid: "invalid" })).success, false);
+});
+
 function rewriteReply(options, kind) {
   const body = JSON.parse(options.body);
   const payload = JSON.parse(body.messages.at(-1).content.split('\n').find((line) => line.startsWith('{"segments":[')));
