@@ -82,14 +82,23 @@ const referenced = [
   manifest.side_panel?.default_path,
   manifest.options_ui?.page,
   ...(manifest.content_scripts || []).flatMap((entry) => entry.js || []),
+  ...(manifest.web_accessible_resources || []).flatMap((entry) => entry.resources || []),
   ...Object.values(manifest.action?.default_icon || {}),
   ...Object.values(manifest.icons || {}),
 ].filter(Boolean);
 const sw = fs.readFileSync(manifest.background.service_worker, "utf8");
 const block = sw.match(/importScripts\(([\s\S]*?)\);/);
 if (block) referenced.push(...[...block[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]));
-for (const page of [manifest.side_panel?.default_path, manifest.options_ui?.page]) {
-  if (!page) continue;
+const htmlPages = new Set([
+  manifest.side_panel?.default_path,
+  manifest.options_ui?.page,
+  "prompts.html",
+  ...(manifest.web_accessible_resources || [])
+    .flatMap((entry) => entry.resources || [])
+    .filter((file) => file.endsWith(".html")),
+].filter(Boolean));
+for (const page of htmlPages) {
+  if (!fs.existsSync(page)) { referenced.push(page); continue; }
   const html = fs.readFileSync(page, "utf8");
   referenced.push(...[...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]));
   referenced.push(...[...html.matchAll(/<link[^>]+href="([^"]+)"/g)].map((m) => m[1]));

@@ -2108,3 +2108,19 @@ test("页内面板只响应宿主 SPA 地址变化，忽略其他标签页",asyn
  await new Promise(r=>setImmediate(r));
  assert.equal(ctx.state.bvid,"BV1yy411c7mD");
 });
+
+test("后台改写全部失败且无缓存译文时退回原文并展示真实错误", async () => {
+  const ctx = createContext({ transcript: transcriptResult(EN) });
+  ctx.state.bvid = "BV1xx411c7mD";
+  await ctx.loadTranscript();
+  const original = ctx.chrome.runtime.sendMessage;
+  ctx.chrome.runtime.sendMessage = async (message) => {
+    if (message.action === "runRewriteTask") {
+      return { success: false, message: "请先在设置页配置 API 密钥" };
+    }
+    return original(message);
+  };
+  await ctx.setTranscriptMode("translated");
+  assert.equal(ctx.state.transcriptMode, "original");
+  assert.match(ctx.el("segmentCount").textContent, /API 密钥/);
+});

@@ -328,16 +328,15 @@ var BILI_SETTINGS = (() => {
   // 兼容旧字段 analysisSystemPrompt → 并入 analysis.md。
   function normalizeCustomSystemPrompts(source = {}) {
     const out = {};
-    const rawMap =
-      source && typeof source.customSystemPrompts === "object" && !Array.isArray(source.customSystemPrompts)
-        ? source.customSystemPrompts
-        : {};
+    // 先取值再判空：typeof null 也是 "object"，存储被写坏时不能让整条读取路径抛异常。
+    const raw = source ? source.customSystemPrompts : undefined;
+    const rawMap = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     for (const file of SYSTEM_PROMPT_FILES) {
       const value = normalizeOneSystemPrompt(rawMap[file]);
       if (value) out[file] = value;
     }
     if (!out["analysis.md"]) {
-      const legacy = normalizeOneSystemPrompt(source.analysisSystemPrompt);
+      const legacy = normalizeOneSystemPrompt(source ? source.analysisSystemPrompt : undefined);
       if (legacy) out["analysis.md"] = legacy;
     }
     return out;

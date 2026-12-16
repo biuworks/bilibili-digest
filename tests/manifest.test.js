@@ -98,6 +98,7 @@ test("清单引用的每个文件都真实存在", () => {
     manifest.side_panel?.default_path,
     manifest.options_ui?.page,
     ...(manifest.content_scripts || []).flatMap((entry) => entry.js || []),
+    ...(manifest.web_accessible_resources || []).flatMap((entry) => entry.resources || []),
     ...Object.values(manifest.action?.default_icon || {}),
     ...Object.values(manifest.icons || {}),
   ].filter(Boolean);
@@ -164,7 +165,7 @@ test("页面脚本引用的全局模块都有对应的 script 标签", () => {
       ? "settings.js"
       : `${name.slice(5).toLowerCase().replace(/_/g, "-")}.js`;
 
-  for (const page of ["sidepanel.html", "options.html"]) {
+  for (const page of ["sidepanel.html", "options.html", "prompts.html"]) {
     const html = readText(page);
     const pageDir = path.dirname(page);
     const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map(
@@ -202,7 +203,7 @@ test("页面脚本引用的全局模块都有对应的 script 标签", () => {
 });
 
 test("HTML 引用的脚本与样式都存在", () => {
-  for (const page of ["sidepanel.html", "options.html"]) {
+  for (const page of ["sidepanel.html", "options.html", "prompts.html"]) {
     const html = readText(page);
     const assets = [
       ...[...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]),

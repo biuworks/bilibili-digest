@@ -59,7 +59,8 @@ function harness({ open = false, initialReply, layout = {} } = {}) {
   return { nodes, messages, document, documentEvents, windowEvents, browserWindow,
     collapse: () => { const callbacks=[...timers.values()]; timers.clear(); callbacks.forEach(fn=>fn()); },
     find: name => nodes.find(n=>n.className === name),
-    broadcast(value) { open = value; listener({ action: 'pagePanelStateChanged', open }); },
+    broadcast(value, extra = {}) { open = value; listener({ action: 'pagePanelStateChanged', open, ...extra }); },
+    broadcastAppearance(value) { listener({ action: 'appearanceChanged', ...value }); },
     broadcastLayout(value) { layout = value; listener({action:'pagePanelLayoutChanged',layout}); },
     savedLayout: () => structuredClone(layout),
     host: () => document.getElementById('bili-digest-page-panel'),
@@ -225,4 +226,47 @@ test('默认布局同步到其他标签页并适应小窗口，不改动关闭�
  assert.equal(b.find('pin').attributes['aria-pressed'],'false');assert.equal(b.find('panel').hidden,true);
  const rect=b.find('panel').getBoundingClientRect();assert.ok(rect.right<=400&&rect.bottom<=300);
  assert.equal(closed.host(),undefined);assert.deepEqual(b.savedLayout(),a.savedLayout());
+});
+
+test('带 expand 打开会立即展开面板；已打开但收起时再次触发也直接展开且不重建 iframe', async () => {
+  const h = harness();
+  await flush();
+  h.broadcast(true, { expand: true });
+  const frame = h.nodes.find(n => n.tag === 'iframe');
+  assert.equal(h.find('panel').hidden, false);
+  // 模拟移出收起后，再次点击 Digest 按钮或扩展图标。
+  h.find('panel').events.pointerleave();
+  h.collapse();
+  assert.equal(h.find('panel').hidden, true);
+  h.broadcast(true, { expand: true });
+  assert.equal(h.find('panel').hidden, false);
+  assert.equal(h.nodes.filter(n => n.tag === 'iframe').length, 1);
+  assert.equal(h.nodes.find(n => n.tag === 'iframe'), frame);
+});
+
+test('仅点击悬浮球或标题栏未拖动时不写回布局，避免小窗口点击覆盖已保存布局', async () => {
+  const layout = { x: 800, y: 200, width: 450, height: 650, bubbleX: 1100, bubbleY: 100, pinned: false, version: 2 };
+  const h = harness({ open: true, layout });
+  await flush();
+  h.browserWindow.innerWidth = 400;
+  h.browserWindow.innerHeight = 300;
+  h.windowEvents.resize();
+  const bubble = h.find('bubble');
+  bubble.events.pointerdown(pointer(bubble, 340, 100));
+  bubble.events.pointerup(pointer(bubble, 340, 100));
+  await flush();
+  assert.equal(h.messages.filter(m => m.action === 'setPagePanelLayout').length, 0);
+  assert.deepEqual(h.savedLayout(), layout);
+});
+
+test('悬浮外壳跟随主题色板与明暗模式广播同步属性', async () => {
+  const h = harness({ open: true });
+  await flush();
+  assert.ok(h.messages.some(m => m.action === 'getAppearance'));
+  h.broadcastAppearance({ accentTheme: 'teal', themeMode: 'dark' });
+  assert.equal(h.host().attributes['data-accent-theme'], 'teal');
+  assert.equal(h.host().attributes['data-theme-mode'], 'dark');
+  h.broadcastAppearance({ accentTheme: 'indigo', themeMode: 'light' });
+  assert.equal(h.host().attributes['data-accent-theme'], 'indigo');
+  assert.equal(h.host().attributes['data-theme-mode'], 'light');
 });

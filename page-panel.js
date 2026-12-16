@@ -5,6 +5,9 @@
   let host = null, ui = null, revision = 0, desiredOpen = false;
   let expanded = false, pinned = false, gesture = null, collapseTimer = null;
   let overBubble = false, overPanel = false;
+  let appearance = { accentTheme: "pink", themeMode: "system" };
+  const ACCENT_THEMES = new Set(["pink", "indigo", "teal", "amber", "violet"]);
+  const THEME_MODES = new Set(["system", "light", "dark"]);
   const defaultLayout = () => ({
     x: Math.max(8, window.innerWidth - 464), y: 90, width: 440, height: 620,
     bubbleX: Math.max(8, window.innerWidth - 64), bubbleY: 24, pinned: false,
@@ -57,6 +60,23 @@
     bubblePosition.x = clamp(bubblePosition.x, 8, window.innerWidth - 52);
     bubblePosition.y = clamp(bubblePosition.y, 8, window.innerHeight - 52);
   }
+  function applyAppearance(next) {
+    if (!next || typeof next !== "object") return;
+    if (ACCENT_THEMES.has(next.accentTheme)) appearance.accentTheme = next.accentTheme;
+    if (THEME_MODES.has(next.themeMode)) appearance.themeMode = next.themeMode;
+    if (!host) return;
+    host.setAttribute("data-accent-theme", appearance.accentTheme);
+    const resolved = appearance.themeMode === "system"
+      ? (typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)")?.matches ? "dark" : "light")
+      : appearance.themeMode;
+    host.setAttribute("data-theme-mode", resolved);
+  }
+  async function syncAppearance() {
+    try {
+      const reply = await chrome.runtime.sendMessage({ action: "getAppearance" });
+      if (reply?.success) applyAppearance(reply);
+    } catch (_) { /* 后台未就绪时保留默认外观 */ }
+  }
   function paint() {
     if (!ui) return;
     constrain();
@@ -83,7 +103,7 @@
     element.addEventListener("pointerdown", event => {
       if (event.button !== 0 || event.target.closest?.(".actions")) return;
       cancelCollapse();
-      gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, original: { ...bounds }, bubble: { ...bubblePosition }, direction };
+      gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, original: { ...bounds }, bubble: { ...bubblePosition }, direction, moved: false };
       element.setPointerCapture(event.pointerId);
       event.preventDefault();
       paint();
@@ -91,6 +111,7 @@
     element.addEventListener("pointermove", event => {
       if (!gesture || gesture.id !== event.pointerId) return;
       const dx = event.clientX - gesture.x, dy = event.clientY - gesture.y;
+      if (dx !== 0 || dy !== 0) gesture.moved = true;
       const original = gesture.original;
       if (direction === "move") {
         bubblePosition.x = gesture.bubble.x + dx; bubblePosition.y = gesture.bubble.y + dy;
@@ -112,6 +133,7 @@
     });
     const finish = event => {
       if (!gesture || gesture.id !== event.pointerId) return;
+      const moved = gesture.moved;
       gesture = null;
       if (element.hasPointerCapture(event.pointerId)) element.releasePointerCapture(event.pointerId);
       // Pointer capture 会延迟 leave；结束时按实际指针位置重新判断。
@@ -122,27 +144,32 @@
       overBubble = contains(ui.bubble);
       overPanel = expanded && contains(ui.panel);
       paint(); scheduleCollapse();
-      saveLayout({ ...bounds, bubbleX: bubblePosition.x, bubbleY: bubblePosition.y });
+      // 仅点击未拖动时不写回存储，避免小窗口里点击把大窗口布局覆盖掉。
+      if (moved) saveLayout({ ...bounds, bubbleX: bubblePosition.x, bubbleY: bubblePosition.y });
     };
     element.addEventListener("pointerup", finish);
     element.addEventListener("pointercancel", finish);
     element.addEventListener("lostpointercapture", finish);
   }
-  function render(open) {
+  function render(open, { expand = false } = {}) {
     desiredOpen = open;
     if (!open) {
       cancelCollapse(); gesture = null; expanded = false;
       overBubble = false; overPanel = false;
       host?.remove(); host = null; ui = null; return;
     }
-    if (host?.isConnected) return;
-    expanded = pinned;
+    if (host?.isConnected) {
+      if (expand) show();
+      return;
+    }
+    expanded = pinned || expand;
+    if (expand) cancelCollapse();
     host = document.createElement("div");
     host.id = "bili-digest-page-panel";
     host.style.cssText = "all:initial!important;position:fixed!important;inset:0!important;z-index:2147483647!important;pointer-events:none!important;display:block!important;";
     const shadow = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
-    style.textContent = `:host{color-scheme:light dark} *{box-sizing:border-box} [hidden]{display:none!important} button{font:13px system-ui;cursor:pointer} .bubble{position:absolute;width:44px;height:44px;border-radius:50%;border:1px solid #ffb4cb;background:#fb7299;color:white;font-weight:750;font-size:16px;box-shadow:0 4px 16px #9f365340;pointer-events:auto;touch-action:none;cursor:grab} .panel{position:absolute;display:flex;flex-direction:column;border:1px solid #e9dce1;border-radius:14px;background:#faf6f7;color:#51424a;box-shadow:0 12px 42px #38202e35;pointer-events:auto;font:13px system-ui} .bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:40px;padding:5px 10px;border-bottom:1px solid #ece4e7;cursor:grab;touch-action:none;user-select:none} .title{font-weight:650;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.actions{display:flex;gap:4px}.actions button{border:0;background:transparent;color:inherit;border-radius:6px;padding:5px 8px;white-space:nowrap}.actions button:hover,.actions button[aria-pressed=true]{background:#fb729924;color:#b53b61} iframe{display:block;border:0;width:100%;flex:1;min-height:0;background:#faf6f7;border-radius:0 0 13px 13px} .handle{position:absolute;touch-action:none;z-index:2}.n,.s{height:8px;left:10px;right:10px;cursor:ns-resize}.n{top:-4px}.s{bottom:-4px}.e,.w{width:8px;top:10px;bottom:10px;cursor:ew-resize}.e{right:-4px}.w{left:-4px}.ne,.nw,.se,.sw{width:14px;height:14px}.ne,.se{right:-4px}.nw,.sw{left:-4px}.ne,.nw{top:-4px}.se,.sw{bottom:-4px}.ne,.sw{cursor:nesw-resize}.nw,.se{cursor:nwse-resize}.se:after{content:'◢';position:absolute;right:4px;bottom:3px;font-size:10px;color:#a29a9e}button:focus-visible{outline:2px solid #b53b61;outline-offset:2px}@media(prefers-color-scheme:dark){.panel,iframe{background:#201b1e;color:#e6dce1;border-color:#4a3b43}.bar{border-color:#4a3b43}}`;
+    style.textContent = `:host{color-scheme:light dark;--dg-accent:#fb7299;--dg-accent-text:#c9385f;--dg-bg:#faf6f7;--dg-text:#2b2629;--dg-border:#ece4e7;--dg-muted:#a29a9e;--dg-shadow:0 12px 42px rgba(56,32,46,.22)}:host([data-accent-theme="indigo"]){--dg-accent:#4c6ef5;--dg-accent-text:#3b5bdb}:host([data-accent-theme="teal"]){--dg-accent:#12b886;--dg-accent-text:#087f5b}:host([data-accent-theme="amber"]){--dg-accent:#f76707;--dg-accent-text:#c2410c}:host([data-accent-theme="violet"]){--dg-accent:#845ef7;--dg-accent-text:#6741d9}:host([data-theme-mode="dark"]){color-scheme:dark;--dg-accent-text:#fb7299;--dg-bg:#17181a;--dg-text:#e3e5e7;--dg-border:#2f3134;--dg-muted:#6b7076;--dg-shadow:0 14px 44px rgba(0,0,0,.55)}:host([data-theme-mode="dark"][data-accent-theme="indigo"]){--dg-accent:#748ffc;--dg-accent-text:#a5b4fc}:host([data-theme-mode="dark"][data-accent-theme="teal"]){--dg-accent:#20c997;--dg-accent-text:#63e6be}:host([data-theme-mode="dark"][data-accent-theme="amber"]){--dg-accent:#ffa94d;--dg-accent-text:#ffc078}:host([data-theme-mode="dark"][data-accent-theme="violet"]){--dg-accent:#9775fa;--dg-accent-text:#d0bfff}@media(prefers-color-scheme:dark){:host(:not([data-theme-mode="light"])){color-scheme:dark;--dg-accent-text:#fb7299;--dg-bg:#17181a;--dg-text:#e3e5e7;--dg-border:#2f3134;--dg-muted:#6b7076;--dg-shadow:0 14px 44px rgba(0,0,0,.55)}:host(:not([data-theme-mode="light"])[data-accent-theme="indigo"]){--dg-accent:#748ffc;--dg-accent-text:#a5b4fc}:host(:not([data-theme-mode="light"])[data-accent-theme="teal"]){--dg-accent:#20c997;--dg-accent-text:#63e6be}:host(:not([data-theme-mode="light"])[data-accent-theme="amber"]){--dg-accent:#ffa94d;--dg-accent-text:#ffc078}:host(:not([data-theme-mode="light"])[data-accent-theme="violet"]){--dg-accent:#9775fa;--dg-accent-text:#d0bfff}}*{box-sizing:border-box}[hidden]{display:none!important}button{font:13px system-ui;cursor:pointer}.bubble{position:absolute;width:44px;height:44px;border-radius:50%;border:1px solid color-mix(in srgb,var(--dg-accent) 45%,white);background:var(--dg-accent);color:white;font-weight:750;font-size:16px;box-shadow:0 4px 16px color-mix(in srgb,var(--dg-accent) 35%,transparent);pointer-events:auto;touch-action:none;cursor:grab}.panel{position:absolute;display:flex;flex-direction:column;border:1px solid var(--dg-border);border-radius:14px;background:var(--dg-bg);color:var(--dg-text);box-shadow:var(--dg-shadow);pointer-events:auto;font:13px system-ui}.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:40px;padding:5px 10px;border-bottom:1px solid var(--dg-border);cursor:grab;touch-action:none;user-select:none}.title{font-weight:650;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.actions{display:flex;gap:4px}.actions button{border:0;background:transparent;color:inherit;border-radius:6px;padding:5px 8px;white-space:nowrap}.actions button:hover,.actions button[aria-pressed=true]{background:color-mix(in srgb,var(--dg-accent) 16%,transparent);color:var(--dg-accent-text)}iframe{display:block;border:0;width:100%;flex:1;min-height:0;background:var(--dg-bg);border-radius:0 0 13px 13px}.handle{position:absolute;touch-action:none;z-index:2}.n,.s{height:8px;left:10px;right:10px;cursor:ns-resize}.n{top:-4px}.s{bottom:-4px}.e,.w{width:8px;top:10px;bottom:10px;cursor:ew-resize}.e{right:-4px}.w{left:-4px}.ne,.nw,.se,.sw{width:14px;height:14px}.ne,.se{right:-4px}.nw,.sw{left:-4px}.ne,.nw{top:-4px}.se,.sw{bottom:-4px}.ne,.sw{cursor:nesw-resize}.nw,.se{cursor:nwse-resize}.se:after{content:'◢';position:absolute;right:4px;bottom:3px;font-size:10px;color:var(--dg-muted)}button:focus-visible{outline:2px solid var(--dg-accent);outline-offset:2px}`;
     const bubble = document.createElement("button");
     bubble.className = "bubble"; bubble.type = "button"; bubble.textContent = "DG";
     bubble.title = "Digest：移入展开，拖动调整位置";
@@ -189,16 +216,23 @@
       handle.title = "拖动调整大小"; draggable(handle, direction); panel.append(handle);
     }
     shadow.append(style, panel, bubble);
-    ui = { panel, bubble, pin, frame }; paint();
+    ui = { panel, bubble, pin, frame };
+    applyAppearance(appearance);
+    paint();
     document.documentElement.appendChild(host);
+    syncAppearance();
   }
   chrome.runtime.onMessage.addListener(message => {
+    if (message?.action === "appearanceChanged") {
+      applyAppearance(message);
+      return;
+    }
     if (message?.action === "pagePanelLayoutChanged") {
       applyLayout(message.layout);
       return;
     }
     if (message?.action !== "pagePanelStateChanged") return;
-    revision++; render(message.open === true);
+    revision++; render(message.open === true, { expand: message.expand === true });
   });
   async function restore() {
     const ticket = revision;

@@ -983,7 +983,9 @@ function applyRewriteTask(task) {
   } else if (state.aiTasks.rewrite?.id === task.id) {
     state.aiTasks.rewrite = null;
     hideProgress("rewrite");
-    if (task.state === "failed") showSegmentNotice("部分内容生成失败，可再次启动补齐。");
+    if (task.state === "failed") {
+      showSegmentNotice(task.message || "部分内容生成失败，可再次启动补齐。");
+    }
   }
   updateTranscriptControls();
 }
@@ -1034,7 +1036,14 @@ async function runRewrite(kind, run) {
     if (result?.attached) applyRewriteTask(result.task);
     else {
       Object.assign(state[spec.field], result?.[spec.field] || {});
-      if (!result?.success) showSegmentNotice(result?.message || `${spec.label}失败`);
+      if (!result?.success) {
+        // 全部失败且本视频尚无任何改写结果时退回原文，免得界面停在空的译文/顺句态。
+        if (!Object.keys(state[spec.field]).length) {
+          if (kind === "polish") state.polishMode = false;
+          else state.transcriptMode = "original";
+        }
+        showSegmentNotice(result?.message || `${spec.label}失败`);
+      }
       repaintSegmentText();
     }
   } catch (_) {

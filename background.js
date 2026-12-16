@@ -174,7 +174,11 @@ async function runManagedAiOperation(taskId, operation, { autoFinish = false } =
       const canceled = signal?.aborted;
       aiTasks.finish(taskId, {
         state: canceled ? "canceled" : result?.success ? "completed" : "failed",
-        message: canceled ? "已取消" : result?.success ? "已完成" : "生成失败",
+        message: canceled
+          ? "已取消"
+          : result?.success
+            ? result?.message || "已完成"
+            : result?.message || "生成失败",
       });
     }
   }
@@ -313,13 +317,15 @@ function isBilibiliPage(value) {
   } catch { return false; }
 }
 
-function setPagePanelOpen(open) {
+function setPagePanelOpen(open, { expandTabId = null } = {}) {
   const operation = pagePanelWrite.then(async () => {
     await chrome.storage.local.set({ [PAGE_PANEL_KEY]: open });
     const tabs = await new Promise(resolve => chrome.tabs.query({ url: "https://*.bilibili.com/*" }, resolve));
-    await Promise.all(tabs.filter(tab => isBilibiliPage(tab.url)).map(tab =>
-      chrome.tabs.sendMessage(tab.id, { action: "pagePanelStateChanged", open }).catch(() => {}),
-    ));
+    await Promise.all(tabs.filter(tab => isBilibiliPage(tab.url)).map(tab => {
+      const payload = { action: "pagePanelStateChanged", open };
+      if (open && expandTabId !== null && tab.id === expandTabId) payload.expand = true;
+      return chrome.tabs.sendMessage(tab.id, payload).catch(() => {});
+    }));
     return { success: true, open };
   });
   pagePanelWrite = operation.catch(() => {});
@@ -328,7 +334,7 @@ function setPagePanelOpen(open) {
 
 async function handleOpenSidePanel(tab) {
   if (!tab || !isBilibiliPage(tab.url)) return { success: false };
-  return setPagePanelOpen(true);
+  return setPagePanelOpen(true, { expandTabId: tab.id });
 }
 
 chrome.action.onClicked.addListener(tab => {
@@ -354,14 +360,18 @@ const contentScriptMatches = chrome.runtime
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !changes[BILI_SETTINGS.STORAGE_KEY]) return;
-  const { accentTheme } = BILI_SETTINGS.normalize(
+  const { accentTheme, themeMode } = BILI_SETTINGS.normalize(
     changes[BILI_SETTINGS.STORAGE_KEY].newValue,
   );
   chrome.tabs.query({ url: contentScriptMatches }, (tabs) => {
     for (const tab of tabs) {
       // 标签页正在导航或还没挂监听时 sendMessage 会 reject，属正常情况。
       chrome.tabs
-        .sendMessage(tab.id, { action: "appearanceChanged", accentTheme })
+        .sendMessage(tab.id, {
+          action: "appearanceChanged",
+          accentTheme,
+          themeMode,
+        })
         .catch(() => {});
     }
   });
@@ -510,7 +520,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === "getAppearance") {
     getSettings()
       .then((settings) =>
-        sendResponse({ success: true, accentTheme: settings.accentTheme }),
+        sendResponse({
+          success: true,
+          accentTheme: settings.accentTheme,
+          themeMode: settings.themeMode,
+        }),
       )
       .catch(() => sendResponse({ success: false }));
     return true; // 异步回复
@@ -1178,6 +1192,17 @@ async function runRewriteQueue(message, signal) {
   throwIfTaskCanceled(signal);
   const failures = results.filter((r) => r.status === "rejected");
   const saved = await BILI_CACHE.load(bvid, { page });
-  return { success: !failures.length, [spec.cacheKey]: saved?.[spec.cacheKey] || {},
-    message: failures.length ? `${failures.length} 批失败，可再次启动补齐。` : "已完成" };
+  const firstError = failures[0]?.reason?.message || "";
+  const summary = !failures.length
+    ? "已完成"
+    : failures.length === batches.length && firstError
+      ? firstError
+      : firstError
+        ? `${failures.length} 批失败（${firstError}），可再次启动补齐。`
+        : `${failures.length} 批失败，可再次启动补齐。`;
+  return {
+    success: !failures.length,
+    [spec.cacheKey]: saved?.[spec.cacheKey] || {},
+    message: summary,
+  };
 }

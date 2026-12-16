@@ -307,7 +307,7 @@ DeepSeek、OpenAI、Anthropic、Gemini、Kimi、智谱、通义千问、硅基�
 ## 详细说明
 
 ```text
-Digest for Bilibili 在 B 站播放页旁边打开一个侧边栏，把当前视频的字幕变成可读、可搜索、可跳转的学习材料。
+Digest for Bilibili 在 B 站页面内打开可移动悬浮面板，把当前视频的字幕变成可读、可搜索、可跳转的学习材料；切到其他网站自动不显示，不影响浏览体验。
 
 功能
 • 字幕阅读 — 字幕取自 B 站官方接口，支持原文 / 译文 / 双语三种视图。多字幕轨的视频可切换轨道，并标明每条轨道的语言与来源（人工 / AI）。当前句跟随播放高亮，点任意一句跳到视频对应时间点，支持全文搜索、一键复制和导出 TXT。
@@ -321,15 +321,15 @@ Digest for Bilibili 在 B 站播放页旁边打开一个侧边栏，把当前视
 
 使用方法
 1. 安装后打开扩展的设置页，填入你自己的模型服务地址与 API 密钥，点「保存并授权」。设置页备有常见服务的地址预设，选一个再填上密钥即可；也可以手动填写任意兼容接口的地址，本机运行的推理服务同样支持。
-2. 打开任意 B 站视频页，点浏览器工具栏上的扩展图标打开侧边栏。
-3. 侧边栏自动加载该视频的字幕。顶部在「字幕 / 概览 / 笔记 / 问答」四个标签间切换。
+2. 打开任意 B 站视频页，点视频页上的「Digest」按钮或浏览器工具栏上的扩展图标打开悬浮面板。
+3. 面板自动加载当前视频的字幕。顶部在「字幕 / 概览 / 笔记 / 问答」四个标签间切换，标题栏支持拖动、缩放、固定与一键恢复默认布局。
 
 隐私
 本扩展没有开发者运营的服务器。开发者不接收、不存储、也不访问用户数据。设置、字幕缓存和笔记全部保存在扩展的本地存储空间，仅留在用户当前设备上，不使用浏览器账号同步存储；卸载扩展时，这些本地数据会由浏览器一并清除。使用 AI 功能时，相关字幕文本、选中的文字、视频标题和你输入的问题会发送到用户在设置页指定的模型服务地址，数据仅用于完成用户主动发起的 AI 功能。扩展没有分析或广告 SDK，不记录浏览历史，也不加载远程代码。完整隐私政策：https://github.com/biuworks/bilibili-digest/blob/main/PRIVACY.md
 
 权限说明
-• 读取和更改 bilibili.com 上的数据 — 在播放页注入「笔记」按钮、识别当前视频编号，并从 B 站官方接口下载字幕文件。仅对视频播放页生效。
-• 读取标签页地址 — 侧边栏独立于网页运行，需要知道你当前在看哪个视频，才能加载对应的字幕。
+• 读取和更改 bilibili.com 上的数据 — 在 B 站页面显示可移动悬浮面板，在播放页注入「Digest / 笔记」按钮、识别当前视频编号，并从 B 站官方接口下载字幕文件。仅对 bilibili.com 生效，不访问其他网站。
+• 读取标签页地址 — 识别当前 B 站宿主标签页的视频地址以加载对应字幕，并在多个 B 站标签页间同步悬浮面板开关与布局。
 • 访问你指定的 AI 服务地址 — 安装时不申请。你在设置页点「保存并授权」时，才按你填写的那一个域名单独申请，可以随时在浏览器的扩展详情页收回。
 
 说明
@@ -363,7 +363,7 @@ Digest for Bilibili
 **单一用途声明**
 
 ```text
-Reads the subtitle track of the Bilibili video the user is currently watching and presents it in a side panel as a searchable, clickable transcript, together with AI-generated learning materials and timestamped notes derived from that transcript.
+Reads the subtitle track of the Bilibili video the user is currently watching and presents it in an in-page floating panel on Bilibili as a searchable, clickable transcript, together with AI-generated learning materials and timestamped notes derived from that transcript.
 ```
 
 ## 商店素材
@@ -391,28 +391,22 @@ python3 scripts/make-store-screenshots.py
 
 以下英文可直接填入商店后台；改动 `manifest.json` 或存储策略时必须同步核对。
 
-**`sidePanel`**
-
-```text
-The extension's interface lives in the browser side panel next to the video player, so the transcript remains visible while the video plays. Clicking the toolbar icon opens this panel.
-```
-
 **`storage`**
 
 ```text
-Stores the user's AI service settings and API key, a local transcript and overview cache, and timestamped notes in extension-local storage. Browser account sync is not used, and the developer cannot access this data.
+Stores the user's AI service settings and API key, floating panel open/layout preferences, a local transcript and overview cache, and timestamped notes in extension-local storage. Browser account sync is not used, and the developer cannot access this data.
 ```
 
 **`tabs`**
 
 ```text
-The side panel needs the active tab URL to identify the current Bilibili video and load its matching subtitle track, and to react when the user navigates to another video. Only the current tab URL and title are used; browsing history is not collected or transmitted.
+The in-page panel identifies its host Bilibili tab URL to load the matching subtitle track, reacts when the user navigates to another video within that tab, and broadcasts panel open/layout state across open Bilibili tabs. Only Bilibili tab URLs and IDs are used; browsing history is not collected or transmitted.
 ```
 
 **主机权限**
 
 ```text
-Install-time hosts are limited to Bilibili: www.bilibili.com is used by the content script on video pages, api.bilibili.com provides video metadata and subtitle-track information, and the hdslb.com CDN serves subtitle JSON files.
+Install-time hosts are limited to Bilibili: *.bilibili.com is used to mount the in-page floating panel only on Bilibili tabs (with video-page buttons injected on www.bilibili.com video/list pages), api.bilibili.com provides video metadata and subtitle-track information, and the hdslb.com CDN serves subtitle JSON files.
 
 The optional hosts are for the AI endpoint selected by the user. The extension requests access to that single origin only when the user clicks Save and authorize. Non-loopback HTTP addresses can be saved, but the API key is transmitted in plaintext and the settings page shows a warning.
 ```
@@ -456,7 +450,9 @@ https://github.com/biuworks/bilibili-digest/blob/main/PRIVACY.md
 - [ ] 顺句、翻译、概览、笔记优化可停止，取消不留半成品。
 - [ ] 笔记二次优化先出预览，确认后才改写正文。
 - [ ] 笔记导出 Markdown 与当前「本视频 / 全部」列表一致。
-- [ ] Edge 切到另一个标签页时侧边栏仍在。
+- [ ] 切到非 B 站标签页不显示悬浮面板；切回 B 站自动恢复，手动关闭后不再自动弹出。
+- [ ] 点击播放页「Digest」按钮或扩展图标，当前 B 站标签页立即展开面板；其他 B 站标签页保持悬浮球态。
+- [ ] 刷新页面或关闭悬浮面板期间，后台顺句/翻译任务继续完成，重开后可关联进度与结果。
 - [ ] 商店截图与当前界面一致且不含个人信息。
 - [ ] 隐私政策 URL 可公开访问。
 - [ ] 联系邮箱已验证。

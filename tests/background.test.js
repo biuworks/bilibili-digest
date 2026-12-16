@@ -1287,3 +1287,36 @@ test("拒绝外站布局写入、过滤非法布局且不接受客户端伪造�
  const result=await ctx.send({action:"setPagePanelLayout",layout:{x:120,pinned:true,version:999999,unknown:3}},sender);
  assert.equal(result.layout.version,1);assert.equal(result.layout.unknown,undefined);
 });
+
+test("点击打开只让触发标签页立即展开，其他 B 站标签页保持默认收起", async () => {
+  const ctx = createBackground();
+  const sender = { tab: { id: 1, windowId: 7, url: "https://www.bilibili.com/video/" + BVID } };
+  ctx.setTabs([sender.tab, { id: 2, url: "https://space.bilibili.com/1" }]);
+  await ctx.send({ action: "openSidePanel" }, sender);
+  const msg1 = ctx.tabMessages.find((m) => m.tabId === 1)?.message;
+  const msg2 = ctx.tabMessages.find((m) => m.tabId === 2)?.message;
+  assert.equal(msg1.open, true);
+  assert.equal(msg1.expand, true);
+  assert.equal(msg2.open, true);
+  assert.equal(msg2.expand, undefined);
+});
+
+test("getAppearance 同时返回 accentTheme 与 themeMode 供悬浮外壳同步", async () => {
+  const ctx = createBackground({
+    initial: { [SETTINGS.STORAGE_KEY]: { accentTheme: "violet", themeMode: "dark" } },
+  });
+  const reply = await ctx.send({ action: "getAppearance" });
+  assert.equal(reply.success, true);
+  assert.equal(reply.accentTheme, "violet");
+  assert.equal(reply.themeMode, "dark");
+});
+
+test("后台改写全部失败时透出具体错误原因，不丢失根因", async () => {
+  const ctx = createBackground({
+    cached: rewriteFixture(),
+    aiReply: () => { throw new Error("Ollama 返回 403，请配置 OLLAMA_ORIGINS"); },
+  });
+  const result = await ctx.send({ action: "runRewriteTask", taskId: "err-msg", kind: "translate", bvid: BVID });
+  assert.equal(result.success, false);
+  assert.match(result.message, /OLLAMA_ORIGINS|403/);
+});

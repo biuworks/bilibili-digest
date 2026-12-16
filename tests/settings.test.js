@@ -578,6 +578,15 @@ test("customSystemPrompts 缺省为空对象且不写内置全文", () => {
   assert.equal(settings.hasCustomSystemPrompt(normalized, "analysis.md"), false);
 });
 
+test("customSystemPrompts 为 null 或非法形态时回落为空对象，不抛异常（#21）", () => {
+  for (const bad of [null, [], "x", 42, true]) {
+    const normalized = settings.normalize({ customSystemPrompts: bad });
+    assert.deepEqual(normalized.customSystemPrompts, {});
+  }
+  const legacy = settings.normalize({ customSystemPrompts: null, analysisSystemPrompt: " keep " });
+  assert.equal(legacy.customSystemPrompts["analysis.md"], "keep");
+});
+
 test("旧字段 analysisSystemPrompt 迁移进 analysis.md", () => {
   const normalized = settings.normalize({
     analysisSystemPrompt: "  legacy analysis  ",
